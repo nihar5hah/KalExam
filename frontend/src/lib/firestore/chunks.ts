@@ -49,7 +49,7 @@ function normalizeSourceTitle(value: string): string {
  * which causes the entire batch to fail silently (caught as session-cache fallback).
  * Fields like sourceYear are optional and may be undefined for YouTube/URL sources.
  */
-function sanitizeChunkForFirestore(chunk: IndexedChunkStored): Record<string, unknown> {
+export function sanitizeChunkForFirestore(chunk: IndexedChunkStored): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(chunk)) {
     if (value !== undefined) {
@@ -96,7 +96,7 @@ async function setActiveChunkVersion(
   );
 }
 
-function getEnabledSourceIds(
+export function getEnabledSourceIds(
   sources: Array<{ id: string; enabled?: boolean }>,
 ): Set<string> {
   return new Set(

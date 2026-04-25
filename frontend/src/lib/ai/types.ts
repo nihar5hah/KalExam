@@ -111,7 +111,7 @@ export type SyllabusChapterHint = {
   materialAvailable: boolean;
 };
 
-function slugifyTopic(topic: string): string {
+export function slugifyTopic(topic: string): string {
   const base = topic
     .toLowerCase()
     .trim()
@@ -177,7 +177,7 @@ function defaultTopic(
   };
 }
 
-function parseChapterTopicTitle(input: string):
+export function parseChapterTopicTitle(input: string):
   | { chapterNumber: number; chapterTitle: string; topicTitle: string }
   | null {
   const normalized = input.replace(/\s+/g, " ").trim();
@@ -319,7 +319,7 @@ function parseWeightageValue(weightage?: string): number {
   return Number.parseFloat(match[1]);
 }
 
-function inferChapterPriority(chapter: {
+export function inferChapterPriority(chapter: {
   weightage?: string;
   topics: StudyTopic[];
   fallbackPriority?: TopicPriority;

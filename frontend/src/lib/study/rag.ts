@@ -168,7 +168,7 @@ type RetrievalOptions = {
 
 const DOCUMENT_SOURCE_TYPES = new Set<RetrievalSourceKind>(["pdf", "docx", "ppt", "url"]);
 
-function tokenize(text: string): string[] {
+export function tokenize(text: string): string[] {
   return text
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
@@ -405,7 +405,7 @@ function buildContextEnvelope(context?: StudyGenerationContext): string[] {
   ];
 }
 
-function scoreChunk(chunk: string, tokens: string[]): number {
+export function scoreChunk(chunk: string, tokens: string[]): number {
   if (!chunk || !tokens.length) {
     return 0;
   }
@@ -421,7 +421,7 @@ function scoreChunk(chunk: string, tokens: string[]): number {
   }, 0);
 }
 
-function toConfidence(score: number): TopicConfidence {
+export function toConfidence(score: number): TopicConfidence {
   if (score >= 10) {
     return "high";
   }
@@ -468,7 +468,7 @@ function defaultKeyExamPoints(topic: string): string[] {
   ];
 }
 
-function cleanRetrievedText(input: string): string {
+export function cleanRetrievedText(input: string): string {
   const normalized = input
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
     .replace(/[•●▪◦]/g, "-")

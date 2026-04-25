@@ -82,12 +82,12 @@ function splitSourceText(text: string, size = 700): string[] {
   return chunks;
 }
 
-function extractYear(fileName: string): string | undefined {
+export function extractYear(fileName: string): string | undefined {
   const match = fileName.match(/(19|20)\d{2}/);
   return match?.[0];
 }
 
-function toSourceType(file: UploadedFile): ParsedSourceChunk["sourceType"] {
+export function toSourceType(file: UploadedFile): ParsedSourceChunk["sourceType"] {
   if (file.category === "previousPapers") {
     return "Previous Paper";
   }
