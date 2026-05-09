@@ -13,6 +13,7 @@ import {
 import { getFirebaseDb } from "@/lib/firebase";
 import { ParsedSourceChunk } from "@/lib/parsing/types";
 import { StudySourceType } from "@/lib/firestore/sources";
+import { FirestoreResult, toFirestoreResult } from "@/lib/firestore/error-handling";
 
 export type IndexedChunk = ParsedSourceChunk & {
   sourceId: string;
@@ -110,112 +111,130 @@ export async function replaceIndexedChunks(
   uid: string,
   strategyId: string,
   chunks: IndexedChunk[],
-): Promise<void> {
+): Promise<FirestoreResult> {
   if (!chunks.length) {
-    return;
+    return { success: true, data: undefined };
   }
 
-  const db = getFirebaseDb();
-  const chunkCollection = indexedChunkCollection(uid, strategyId);
-  const activeVersion = await getActiveChunkVersion(uid, strategyId);
-  const nextVersion = (activeVersion ?? 0) + 1;
+  try {
+    const db = getFirebaseDb();
+    const chunkCollection = indexedChunkCollection(uid, strategyId);
+    const activeVersion = await getActiveChunkVersion(uid, strategyId);
+    const nextVersion = (activeVersion ?? 0) + 1;
 
-  const BATCH_LIMIT = 400;
-  for (let index = 0; index < chunks.length; index += BATCH_LIMIT) {
-    const batch = writeBatch(db);
-    const slice = chunks.slice(index, index + BATCH_LIMIT);
-    for (const chunk of slice) {
-      batch.set(doc(chunkCollection), sanitizeChunkForFirestore({ ...chunk, _v: nextVersion }));
+    const BATCH_LIMIT = 400;
+    for (let index = 0; index < chunks.length; index += BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      const slice = chunks.slice(index, index + BATCH_LIMIT);
+      for (const chunk of slice) {
+        batch.set(doc(chunkCollection), sanitizeChunkForFirestore({ ...chunk, _v: nextVersion }));
+      }
+      await batch.commit();
     }
-    await batch.commit();
-  }
 
-  await setActiveChunkVersion(uid, strategyId, nextVersion, chunks.length);
+    await setActiveChunkVersion(uid, strategyId, nextVersion, chunks.length);
 
-  const existing = await getDocs(chunkCollection);
-  const oldRefs = existing.docs.filter((item) => {
-    const data = item.data() as IndexedChunkStored;
-    return data._v !== nextVersion;
-  });
+    const existing = await getDocs(chunkCollection);
+    const oldRefs = existing.docs.filter((item) => {
+      const data = item.data() as IndexedChunkStored;
+      return data._v !== nextVersion;
+    });
 
-  for (let index = 0; index < oldRefs.length; index += BATCH_LIMIT) {
-    const batch = writeBatch(db);
-    const slice = oldRefs.slice(index, index + BATCH_LIMIT);
-    for (const item of slice) {
-      batch.delete(item.ref);
+    for (let index = 0; index < oldRefs.length; index += BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      const slice = oldRefs.slice(index, index + BATCH_LIMIT);
+      for (const item of slice) {
+        batch.delete(item.ref);
+      }
+      await batch.commit();
     }
-    await batch.commit();
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[chunks] replaceIndexedChunks failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
   }
 }
 
 export async function getIndexedChunks(
   uid: string,
   strategyId: string,
-): Promise<IndexedChunkBundle> {
-  const db = getFirebaseDb();
-  const sourceCollection = collection(db, "users", uid, "strategies", strategyId, "sources");
-  const sourcesSnapshot = await getDocs(sourceCollection);
+): Promise<FirestoreResult<IndexedChunkBundle>> {
+  try {
+    const db = getFirebaseDb();
+    const sourceCollection = collection(db, "users", uid, "strategies", strategyId, "sources");
+    const sourcesSnapshot = await getDocs(sourceCollection);
 
-  const sourceTypeMap = new Map<string, StudySourceType>();
-  const enabledSourceTitleToId = new Map<string, string>();
-  const sourceRecords: Array<{ id: string; enabled?: boolean }> = [];
-  sourcesSnapshot.docs.forEach((item) => {
-    const data = item.data() as { enabled?: boolean; type?: StudySourceType; title?: string };
-    sourceRecords.push({ id: item.id, enabled: data.enabled });
-    sourceTypeMap.set(item.id, data.type ?? "text");
-    if (data.enabled !== false && data.title?.trim()) {
-      enabledSourceTitleToId.set(normalizeSourceTitle(data.title), item.id);
+    const sourceTypeMap = new Map<string, StudySourceType>();
+    const enabledSourceTitleToId = new Map<string, string>();
+    const sourceRecords: Array<{ id: string; enabled?: boolean }> = [];
+    sourcesSnapshot.docs.forEach((item) => {
+      const data = item.data() as { enabled?: boolean; type?: StudySourceType; title?: string };
+      sourceRecords.push({ id: item.id, enabled: data.enabled });
+      sourceTypeMap.set(item.id, data.type ?? "text");
+      if (data.enabled !== false && data.title?.trim()) {
+        enabledSourceTitleToId.set(normalizeSourceTitle(data.title), item.id);
+      }
+    });
+
+    const enabledSourceIds = getEnabledSourceIds(sourceRecords);
+
+    if (!enabledSourceIds.size) {
+      return {
+        success: true,
+        data: {
+          chunks: [],
+          sourceTypeMap,
+          enabledSourceIds,
+          enabledSourceTitleToId,
+        },
+      };
     }
-  });
 
-  const enabledSourceIds = getEnabledSourceIds(sourceRecords);
+    const activeVersion = await getActiveChunkVersion(uid, strategyId);
+    const chunkCollection = indexedChunkCollection(uid, strategyId);
+    const chunkSnapshots = [];
+    const enabledIdsList = [...enabledSourceIds];
+    const FIRESTORE_IN_LIMIT = 10;
+    for (let index = 0; index < enabledIdsList.length; index += FIRESTORE_IN_LIMIT) {
+      const batchIds = enabledIdsList.slice(index, index + FIRESTORE_IN_LIMIT);
+      chunkSnapshots.push(getDocs(query(chunkCollection, where("sourceId", "in", batchIds))));
+    }
 
-  if (!enabledSourceIds.size) {
+    const chunkResults = await Promise.all(chunkSnapshots);
+
+    const chunks = chunkResults
+      .flatMap((snapshot) => snapshot.docs)
+      .map((item) => item.data() as IndexedChunkStored)
+      .filter((chunk) => {
+        const versionMatches =
+          typeof activeVersion === "number"
+            ? chunk._v === activeVersion
+            : typeof chunk._v !== "number";
+        return versionMatches && enabledSourceIds.has(chunk.sourceId);
+      })
+      .map((chunk) => ({
+        sourceId: chunk.sourceId,
+        text: chunk.text,
+        sourceType: chunk.sourceType,
+        sourceName: chunk.sourceName,
+        sourceYear: chunk.sourceYear,
+        section: chunk.section,
+      }));
+
     return {
-      chunks: [],
-      sourceTypeMap,
-      enabledSourceIds,
-      enabledSourceTitleToId,
+      success: true,
+      data: {
+        chunks,
+        sourceTypeMap,
+        enabledSourceIds,
+        enabledSourceTitleToId,
+      },
     };
+  } catch (error) {
+    console.error("[chunks] getIndexedChunks failed:", error);
+    return toFirestoreResult(error, "firestore_read_failed");
   }
-
-  const activeVersion = await getActiveChunkVersion(uid, strategyId);
-  const chunkCollection = indexedChunkCollection(uid, strategyId);
-  const chunkSnapshots = [];
-  const enabledIdsList = [...enabledSourceIds];
-  const FIRESTORE_IN_LIMIT = 10;
-  for (let index = 0; index < enabledIdsList.length; index += FIRESTORE_IN_LIMIT) {
-    const batchIds = enabledIdsList.slice(index, index + FIRESTORE_IN_LIMIT);
-    chunkSnapshots.push(getDocs(query(chunkCollection, where("sourceId", "in", batchIds))));
-  }
-
-  const chunkResults = await Promise.all(chunkSnapshots);
-
-  const chunks = chunkResults
-    .flatMap((snapshot) => snapshot.docs)
-    .map((item) => item.data() as IndexedChunkStored)
-    .filter((chunk) => {
-      const versionMatches =
-        typeof activeVersion === "number"
-          ? chunk._v === activeVersion
-          : typeof chunk._v !== "number";
-      return versionMatches && enabledSourceIds.has(chunk.sourceId);
-    })
-    .map((chunk) => ({
-      sourceId: chunk.sourceId,
-      text: chunk.text,
-      sourceType: chunk.sourceType,
-      sourceName: chunk.sourceName,
-      sourceYear: chunk.sourceYear,
-      section: chunk.section,
-    }));
-
-  return {
-    chunks,
-    sourceTypeMap,
-    enabledSourceIds,
-    enabledSourceTitleToId,
-  };
 }
 
 export async function getEnabledSourceBundle(
@@ -252,25 +271,32 @@ export async function appendIndexedChunks(
   uid: string,
   strategyId: string,
   chunks: IndexedChunk[],
-): Promise<void> {
+): Promise<FirestoreResult> {
   if (!chunks.length) {
-    return;
+    return { success: true, data: undefined };
   }
 
-  const db = getFirebaseDb();
-  const activeVersion = await getActiveChunkVersion(uid, strategyId);
-  const chunkCollection = indexedChunkCollection(uid, strategyId);
-  const BATCH_LIMIT = 400;
-  for (let index = 0; index < chunks.length; index += BATCH_LIMIT) {
-    const batch = writeBatch(db);
-    const slice = chunks.slice(index, index + BATCH_LIMIT);
-    for (const chunk of slice) {
-      if (typeof activeVersion === "number") {
-        batch.set(doc(chunkCollection), sanitizeChunkForFirestore({ ...chunk, _v: activeVersion }));
-      } else {
-        batch.set(doc(chunkCollection), sanitizeChunkForFirestore(chunk));
+  try {
+    const db = getFirebaseDb();
+    const activeVersion = await getActiveChunkVersion(uid, strategyId);
+    const chunkCollection = indexedChunkCollection(uid, strategyId);
+    const BATCH_LIMIT = 400;
+    for (let index = 0; index < chunks.length; index += BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      const slice = chunks.slice(index, index + BATCH_LIMIT);
+      for (const chunk of slice) {
+        if (typeof activeVersion === "number") {
+          batch.set(doc(chunkCollection), sanitizeChunkForFirestore({ ...chunk, _v: activeVersion }));
+        } else {
+          batch.set(doc(chunkCollection), sanitizeChunkForFirestore(chunk));
+        }
       }
+      await batch.commit();
     }
-    await batch.commit();
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[chunks] appendIndexedChunks failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
   }
 }

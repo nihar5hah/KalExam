@@ -5,7 +5,7 @@ import { splitIntoChunks } from "@/lib/parsing/chunker";
 import { parseUploadedFiles } from "@/lib/parsing";
 import { ingestUrlContent } from "@/lib/parsing/url";
 import { ingestYouTubeTranscript } from "@/lib/parsing/youtube";
-import { precomputeEmbeddingVectors } from "@/lib/study/precompute";
+import { RequestAuthError, getAuthenticatedUid } from "@/lib/server/auth";
 
 type SourceIndexRequest = {
   files?: UploadedFile[];
@@ -99,14 +99,92 @@ function formatIndexError(error: unknown): string {
   return "Unable to index sources";
 }
 
+function isValidUploadedFileUrl(rawUrl: string, uid: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "https:" || url.hostname !== "firebasestorage.googleapis.com") {
+      return false;
+    }
+
+    const objectPath = decodeURIComponent(url.pathname.split("/o/")[1]?.split("/")[0] ?? "");
+    return objectPath.startsWith(`users/${uid}/`);
+  } catch {
+    return false;
+  }
+}
+
+function isValidHttpsUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "https:") {
+      return false;
+    }
+
+    const hostname = url.hostname.toLowerCase();
+    if (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "::1" ||
+      hostname.endsWith(".local") ||
+      /^10\./.test(hostname) ||
+      /^192\.168\./.test(hostname) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname) ||
+      /^169\.254\./.test(hostname)
+    ) {
+      return false;
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isValidYouTubeUrl(rawUrl: string): boolean {
+  if (!isValidHttpsUrl(rawUrl)) {
+    return false;
+  }
+
+  const hostname = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, "");
+  return hostname === "youtube.com" || hostname === "m.youtube.com" || hostname === "youtu.be";
+}
+
+function validateSourceIndexRequest(body: SourceIndexRequest, uid: string): string | null {
+  for (const file of body.files ?? []) {
+    if (!isValidUploadedFileUrl(file.url, uid)) {
+      return `${file.name || "Uploaded file"} is not a valid file for this account.`;
+    }
+  }
+
+  for (const youtubeUrl of body.youtubeUrls ?? []) {
+    if (!isValidYouTubeUrl(youtubeUrl)) {
+      return "Invalid YouTube URL.";
+    }
+  }
+
+  for (const websiteUrl of body.websiteUrls ?? []) {
+    if (!isValidHttpsUrl(websiteUrl)) {
+      return "Only public HTTPS website URLs can be indexed.";
+    }
+  }
+
+  return null;
+}
+
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
   logLifecycle("idle");
   try {
+    const authenticatedUid = await getAuthenticatedUid(request);
     logStage("START_INDEX");
     logLifecycle("preparing");
     const body = (await request.json()) as SourceIndexRequest;
+    const validationError = validateSourceIndexRequest(body, authenticatedUid);
+    if (validationError) {
+      return NextResponse.json({ error: validationError }, { status: 400 });
+    }
+
     const files = body.files ?? [];
     const youtubeUrls = body.youtubeUrls ?? [];
     const websiteUrls = body.websiteUrls ?? [];
@@ -305,10 +383,6 @@ export async function POST(request: Request) {
     }
 
     logLifecycle("saving", { sourceCount: sourceMap.size, chunkCount: chunks.length });
-    void precomputeEmbeddingVectors(chunks).catch((error) => {
-      const message = error instanceof Error ? error.message : "unknown";
-      console.warn("[source-index] embedding precompute skipped", { message });
-    });
     logLifecycle("completed");
     return NextResponse.json({
       sources: Array.from(sourceMap.values()),
@@ -316,6 +390,10 @@ export async function POST(request: Request) {
       warnings: parsed.warnings,
     });
   } catch (error) {
+    if (error instanceof RequestAuthError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+
     const detail = formatIndexError(error);
     logLifecycle("failed", { error: detail });
     return NextResponse.json({ error: "Unable to index sources", detail }, { status: 400 });

@@ -138,6 +138,7 @@ Chunks are stored in Firestore with token-overlap metadata. At query time, BM25-
 ```bash
 git clone https://github.com/nihar5hah/kalexam.git
 cd kalexam
+cd frontend
 npm install
 cp .env.example .env.local
 ```
@@ -164,6 +165,7 @@ FIREBASE_PROJECT_ID=
 
 # AI Provider
 GEMINI_API_KEY=
+WORKER_SECRET=                 # Required for scheduled job recovery/sweep endpoints
 ```
 
 ### Run Locally
@@ -213,9 +215,11 @@ src/
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/generate-strategy/jobs` | Start a strategy generation job |
+| `POST` | `/api/generate-strategy/jobs/run` | Execute a queued strategy job |
 | `GET` | `/api/generate-strategy/jobs?id=` | Poll job status |
-| `GET` | `/api/generate-strategy/jobs/recover` | Recover a stuck job |
-| `POST` | `/api/sources/index` | Index a new source into the RAG store |
+| `POST` | `/api/generate-strategy/jobs/recover` | Recover stale jobs, protected by `x-worker-secret` |
+| `POST` | `/api/generate-strategy/jobs/sweep` | Delete old completed/failed job documents, protected by `x-worker-secret` |
+| `POST` | `/api/sources/index` | Index an authenticated user's source into the RAG store |
 | `POST` | `/api/study/topic` | Get AI-generated study content for a topic |
 | `POST` | `/api/study/ask` | Chat Q&A (streaming) |
 | `POST` | `/api/study/exam-mode` | Get readiness score + likely questions |

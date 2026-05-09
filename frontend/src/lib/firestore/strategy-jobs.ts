@@ -1,16 +1,7 @@
-/**
- * In-memory strategy job store for server-side API routes.
- *
- * Strategy job documents are created and updated exclusively from Next.js API
- * routes (server side). Using the Firebase client SDK server-side has no
- * authenticated user context, so every Firestore write would be rejected with
- * PERMISSION_DENIED by the security rules.  Keeping this state in memory
- * avoids that entirely — the `runtime = "nodejs"` on the route keeps the
- * process alive between requests so state is preserved for the lifetime of
- * a job.
- */
+import { FieldValue, Timestamp } from "firebase-admin/firestore";
 
-import { StrategyResult } from "@/lib/ai/types";
+import { StrategyResult, UploadedFile } from "@/lib/ai/types";
+import { getAdminFirestore } from "@/lib/firebase-admin";
 
 export type StrategyJobStage =
   | "queued"
@@ -23,51 +14,259 @@ export type StrategyJobStage =
 
 export type StrategyJobStatus = "running" | "complete" | "failed";
 
+export type StrategyPipelineRequest = {
+  hoursLeft: number;
+  syllabusFiles: UploadedFile[];
+  syllabusTextInput?: string;
+  studyMaterialFiles: UploadedFile[];
+  previousPaperFiles: UploadedFile[];
+  modelType?: "gemini" | "custom";
+  modelConfig?: {
+    baseUrl?: string;
+    apiKey?: string;
+    modelName?: string;
+  } | null;
+};
+
 export type StrategyJobDoc = {
   jobId: string;
   userId: string;
   status: StrategyJobStatus;
   stage: StrategyJobStage;
   progress: number;
-  createdAt: number;
-  updatedAt: number;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+  completedAt?: Timestamp;
+  failedAt?: Timestamp;
   strategy?: StrategyResult;
   error?: string;
+  errorCode?: string;
+  retryCount: number;
+  maxRetries: number;
+  clientJobId?: string;
+  request?: StrategyPipelineRequest;
+  leaseExpiresAt?: Timestamp;
 };
 
-// Module-level map — lives as long as the Node.js process.
-const jobStore = new Map<string, StrategyJobDoc>();
+function jobDocRef(userId: string, jobId: string) {
+  const db = getAdminFirestore();
+  return db.collection("users").doc(userId).collection("strategyJobs").doc(jobId);
+}
 
 export async function createStrategyJobDoc(input: {
   jobId: string;
   userId: string;
   stage: StrategyJobStage;
   progress: number;
+  clientJobId?: string;
+  request?: StrategyPipelineRequest;
 }): Promise<void> {
-  const now = Date.now();
-  jobStore.set(input.jobId, {
+  const ref = jobDocRef(input.userId, input.jobId);
+
+  const now = FieldValue.serverTimestamp();
+
+  await ref.set({
     jobId: input.jobId,
     userId: input.userId,
-    status: "running",
+    status: "running" as const,
     stage: input.stage,
     progress: input.progress,
+    retryCount: 0,
+    maxRetries: 2,
+    clientJobId: input.clientJobId ?? null,
+    request: input.request ?? null,
     createdAt: now,
     updatedAt: now,
   });
 }
 
-export async function updateStrategyJobDoc(
-  _userId: string,
+export async function getStrategyJobDoc(
+  userId: string,
   jobId: string,
-  patch: Partial<Pick<StrategyJobDoc, "status" | "stage" | "progress" | "error" | "strategy">>,
-): Promise<void> {
-  const existing = jobStore.get(jobId);
-  if (!existing) return;
-  jobStore.set(jobId, { ...existing, ...patch, updatedAt: Date.now() });
+): Promise<StrategyJobDoc | null> {
+  const ref = jobDocRef(userId, jobId);
+  const snapshot = await ref.get();
+
+  if (!snapshot.exists) {
+    return null;
+  }
+
+  const data = snapshot.data() as StrategyJobDoc;
+  if (data.userId !== userId) {
+    return null;
+  }
+
+  return data;
 }
 
-export async function getStrategyJobDoc(userId: string, jobId: string): Promise<StrategyJobDoc | null> {
-  const job = jobStore.get(jobId);
-  if (!job || job.userId !== userId) return null;
-  return job;
+export async function updateStrategyJobDoc(
+  userId: string,
+  jobId: string,
+  patch: Partial<
+    Pick<
+      StrategyJobDoc,
+      "status" | "stage" | "progress" | "error" | "errorCode" | "strategy" | "completedAt" | "failedAt" | "retryCount"
+    >
+  >,
+): Promise<void> {
+  const ref = jobDocRef(userId, jobId);
+  const update: Record<string, unknown> = { ...patch, updatedAt: FieldValue.serverTimestamp() };
+
+  // Remove undefined values so Firestore doesn't reject them
+  for (const key of Object.keys(update)) {
+    if (update[key] === undefined) {
+      delete update[key];
+    }
+  }
+
+  await ref.update(update);
+}
+
+export async function completeStrategyJob(
+  userId: string,
+  jobId: string,
+  strategy: StrategyResult,
+): Promise<void> {
+  const ref = jobDocRef(userId, jobId);
+  const now = FieldValue.serverTimestamp();
+
+  await ref.update({
+    status: "complete",
+    stage: "complete",
+    progress: 100,
+    strategy,
+    completedAt: now,
+    updatedAt: now,
+    error: FieldValue.delete(),
+    errorCode: FieldValue.delete(),
+    failedAt: FieldValue.delete(),
+    leaseExpiresAt: FieldValue.delete(),
+  });
+}
+
+export async function findJobByClientJobId(
+  userId: string,
+  clientJobId: string,
+): Promise<StrategyJobDoc | null> {
+  const db = getAdminFirestore();
+  const snapshot = await db
+    .collection("users")
+    .doc(userId)
+    .collection("strategyJobs")
+    .where("clientJobId", "==", clientJobId)
+    .limit(1)
+    .get();
+
+  if (snapshot.empty) {
+    return null;
+  }
+
+  return snapshot.docs[0].data() as StrategyJobDoc;
+}
+
+export async function listStaleJobs(maxAgeMs: number): Promise<StrategyJobDoc[]> {
+  const db = getAdminFirestore();
+  const cutoff = Timestamp.fromMillis(Date.now() - maxAgeMs);
+
+  const snapshot = await db
+    .collectionGroup("strategyJobs")
+    .where("status", "==", "running")
+    .where("updatedAt", "<", cutoff)
+    .limit(100)
+    .get();
+
+  return snapshot.docs.map((doc) => doc.data() as StrategyJobDoc);
+}
+
+export async function markJobFailed(
+  userId: string,
+  jobId: string,
+  error: string,
+  errorCode?: string,
+): Promise<void> {
+  const ref = jobDocRef(userId, jobId);
+  const now = FieldValue.serverTimestamp();
+
+  await ref.update({
+    status: "failed",
+    stage: "failed",
+    progress: 100,
+    error,
+    errorCode: errorCode ?? null,
+    failedAt: now,
+    updatedAt: now,
+    leaseExpiresAt: FieldValue.delete(),
+  });
+}
+
+export async function resetJobForRetry(userId: string, jobId: string): Promise<void> {
+  const job = await getStrategyJobDoc(userId, jobId);
+  if (!job) {
+    return;
+  }
+
+  if (job.retryCount >= job.maxRetries) {
+    return;
+  }
+
+  const ref = jobDocRef(userId, jobId);
+
+  await ref.update({
+    status: "running",
+    stage: "queued",
+    progress: 35,
+    retryCount: job.retryCount + 1,
+    updatedAt: FieldValue.serverTimestamp(),
+    error: FieldValue.delete(),
+    errorCode: FieldValue.delete(),
+    failedAt: FieldValue.delete(),
+    leaseExpiresAt: FieldValue.delete(),
+  });
+}
+
+export async function claimStrategyJobRun(
+  userId: string,
+  jobId: string,
+  leaseMs: number,
+): Promise<boolean> {
+  const db = getAdminFirestore();
+  const ref = jobDocRef(userId, jobId);
+  const nowMs = Date.now();
+  const leaseExpiresAt = Timestamp.fromMillis(nowMs + leaseMs);
+
+  return db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists) {
+      return false;
+    }
+
+    const job = snapshot.data() as StrategyJobDoc;
+    if (job.status !== "running") {
+      return false;
+    }
+
+    const existingLeaseMs = job.leaseExpiresAt?.toMillis?.() ?? 0;
+    if (existingLeaseMs > nowMs) {
+      return false;
+    }
+
+    transaction.update(ref, {
+      leaseExpiresAt,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return true;
+  });
+}
+
+export async function countRunningJobs(userId: string): Promise<number> {
+  const db = getAdminFirestore();
+  const snapshot = await db
+    .collection("users")
+    .doc(userId)
+    .collection("strategyJobs")
+    .where("status", "==", "running")
+    .count()
+    .get();
+
+  return snapshot.data().count;
 }

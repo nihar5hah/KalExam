@@ -1,10 +1,10 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useState } from "react";
 import { toast } from "sonner";
 import dynamic from "next/dynamic";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, ArrowRight, Check } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 import { AuthenticatedNavBar } from "@/components/AuthenticatedNavBar";
@@ -18,48 +18,39 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { TextShimmerWave } from "@/components/ui/text-shimmer-wave";
 import { useAuth } from "@/components/AuthProvider";
+import { SourceCitation } from "@/lib/ai/types";
 import {
-  SourceCitation,
-  StrategyResult,
-  StudyQuestionCard,
-  StudyTopic,
-  TopicConfidence,
-  UploadedFile,
-  normalizeStrategyResult,
-} from "@/lib/ai/types";
-import {
-  getStrategyById,
-  listRecentStrategies,
-  markTopicCompleted,
-  saveStudyTopicCache,
-} from "@/lib/firestore/strategies";
-import {
-  getStudyAnswerCacheFromSession,
-  getStudySessionByStrategyId,
-  getChatCacheFromSession,
-  markTopicCompletedInSession,
-  markTopicLearningInSession,
-  markTopicSkippedInSession,
   recordAiTelemetryInSession,
   recordQuizAttemptInSession,
   saveStudyAnswerCacheToSession,
-  saveChatCacheToSession,
+  getStudyAnswerCacheFromSession,
 } from "@/lib/firestore/study-sessions";
-import {
-  StudySourceRecord,
-  listStudySources,
-  removeStudySource,
-  setStudySourceEnabled,
-  updateStudySourceChunkCount,
-  upsertStudySource,
-} from "@/lib/firestore/sources";
-import { appendIndexedChunks, replaceIndexedChunks } from "@/lib/firestore/chunks";
 import { FALLBACK_MESSAGE } from "@/lib/study/constants";
+import { isFallbackLikeLearnPayload } from "@/lib/study/fallback-detection";
 import {
-  isFallbackLikeChatPayload,
-  isFallbackLikeLearnPayload,
-  isFallbackLikeTopicPayload,
-} from "@/lib/study/fallback-detection";
+  ERROR_TAXONOMY,
+  FirestoreResult,
+  classifyFirestoreError,
+} from "@/lib/firestore/error-handling";
+
+import { useModelSelection } from "@/components/hooks/use-model-selection";
+import { useStudySession } from "@/components/hooks/use-study-session";
+import { useStudySources } from "@/components/hooks/use-study-sources";
+import { useStudyChat } from "@/components/hooks/use-study-chat";
+import { useQuickActions } from "@/components/hooks/use-quick-actions";
+import { useTopicProgress } from "@/components/hooks/use-topic-progress";
+import { useExamMode } from "@/components/hooks/use-exam-mode";
+import {
+  STUDY_CACHE_SCHEMA_VERSION,
+  LearnItemApiResponse,
+  MicroQuizApiResponse,
+  MicroQuizQuestion,
+  TopicStudyApiResponse,
+  confidenceClass,
+  formatExamTimeRemaining,
+  getModelCacheKey,
+  readSseResponse,
+} from "@/components/hooks/study-types";
 
 const DesktopStudyChatPanel = dynamic(
   () => import("@/components/study/StudyChatPanel").then((module) => module.DesktopStudyChatPanel),
@@ -75,443 +66,6 @@ const StudyKeyExamCard = dynamic(
   () => import("@/components/study/StudyKeyExamCard").then((module) => module.StudyKeyExamCard),
   { ssr: false },
 );
-
-type StudyModelPayload =
-  | {
-      modelType: "gemini";
-      modelConfig?: undefined;
-    }
-  | {
-      modelType: "custom";
-      modelConfig: {
-        baseUrl: string;
-        apiKey: string;
-        modelName: string;
-      };
-    };
-
-type TopicStudyApiResponse = {
-  whatToLearn: string[];
-  explanation: {
-    concept: string;
-    simpleExplanation: string;
-    example: string;
-    examTip: string;
-  };
-  keyDefinitions?: string[];
-  differences?: Array<{
-    conceptA: string;
-    conceptB: string;
-    definition: string;
-    role: string;
-    example: string;
-    examImportance: string;
-  }>;
-  examplesFromMaterial?: string[];
-  examTips?: string[];
-  typicalExamQuestions?: StudyQuestionCard[];
-  keyExamPoints: string[];
-  confidence: TopicConfidence;
-  estimatedTime: string;
-  examLikelihoodScore?: number;
-  examLikelihoodLabel?: "VERY LIKELY" | "HIGH" | "MEDIUM" | "LOW";
-  sourceRefs?: SourceCitation[];
-  materialCoverage?: number;
-  lowMaterialConfidence?: boolean;
-  routingMeta?: {
-    taskType: string;
-    modelUsed: string;
-    fallbackTriggered: boolean;
-    fallbackReason?: string;
-    latencyMs: number;
-  };
-};
-
-type TopicAskApiResponse = {
-  answer: string;
-  confidence: TopicConfidence;
-  citations?: SourceCitation[];
-  usedVideoContext?: boolean;
-  retrievedChunks?: Array<{ sourceName: string; sourceType: string; score: number; selected: boolean }>;
-  routingMeta?: {
-    taskType: string;
-    modelUsed: string;
-    fallbackTriggered: boolean;
-    fallbackReason?: string;
-    latencyMs: number;
-  };
-};
-
-type LearnItemApiResponse = {
-  conceptExplanation: string;
-  example: string;
-  examTip: string;
-  typicalExamQuestion: string;
-  fullAnswer: string;
-  confidence: TopicConfidence;
-  citations: SourceCitation[];
-  retrievedChunks?: Array<{ sourceName: string; sourceType: string; score: number; selected: boolean }>;
-  routingMeta?: {
-    taskType: string;
-    modelUsed: string;
-    fallbackTriggered: boolean;
-    fallbackReason?: string;
-    latencyMs: number;
-  };
-};
-
-type MicroQuizQuestion = {
-  question: string;
-  answer: string;
-  explanation: string;
-  difficulty: "easy" | "medium" | "hard";
-};
-
-type MicroQuizApiResponse = {
-  questions: MicroQuizQuestion[];
-  citations: SourceCitation[];
-  retrievedChunks?: Array<{ sourceName: string; sourceType: string; score: number; selected: boolean }>;
-  routingMeta?: {
-    taskType: string;
-    modelUsed: string;
-    fallbackTriggered: boolean;
-    fallbackReason?: string;
-    latencyMs: number;
-  };
-};
-
-type ExamModeApiResponse = {
-  likelyQuestions: Array<{
-    question: string;
-    expectedAnswer: string;
-    difficulty: "easy" | "medium" | "hard";
-    timeLimitMinutes: number;
-  }>;
-  readinessScore: number;
-  confidence: TopicConfidence;
-  weakAreas: string[];
-  examTip: string;
-  citations: SourceCitation[];
-  retrievedChunks?: Array<{ sourceName: string; sourceType: string; score: number; selected: boolean }>;
-  routingMeta?: {
-    taskType: string;
-    modelUsed: string;
-    fallbackTriggered: boolean;
-    fallbackReason?: string;
-    latencyMs: number;
-  };
-};
-
-type ChatMessage = {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  confidence?: TopicConfidence;
-  citations?: SourceCitation[];
-  usedVideoContext?: boolean;
-};
-
-type QuickActionKey = "difference" | "example" | "examQuestion" | "explainSimply";
-
-type QuickActionState = Record<
-  QuickActionKey,
-  {
-    loading: boolean;
-    content: string;
-    confidence?: TopicConfidence;
-  }
->;
-
-type SourceIndexResponse = {
-  error?: string;
-  detail?: string;
-  warnings?: string[];
-  sources: Array<{
-    id: string;
-    type: "pdf" | "ppt" | "docx" | "text" | "youtube" | "url";
-    title: string;
-    status: "indexed" | "error";
-    enabled: boolean;
-    fileUrl?: string;
-    youtubeUrl?: string;
-    websiteUrl?: string;
-    videoId?: string;
-    aiGeneratedTranscript?: boolean;
-    transcriptSource?: "captions" | "ai-reconstructed";
-    videoLanguage?: "english" | "hindi" | "other";
-    translatedToEnglish?: boolean;
-    chunkCount: number;
-    errorMessage?: string;
-  }>;
-  chunks: Array<{
-    sourceId: string;
-    text: string;
-    sourceType: "Previous Paper" | "Question Bank" | "Study Material" | "Syllabus Derived";
-    sourceName: string;
-    sourceYear?: string;
-    section: string;
-  }>;
-};
-
-type StreamEnvelope<TPayload> =
-  | { type: "started" }
-  | { type: "delta"; chunk?: string }
-  | { type: "done"; payload?: TPayload }
-  | { type: "error"; message?: string };
-
-const STUDY_CACHE_SCHEMA_VERSION = "v3";
-
-type SourceAddStatus =
-  | "idle"
-  | "validating"
-  | "fetching"
-  | "fetching-transcript"
-  | "fetching-metadata"
-  | "ai-reconstruction"
-  | "extracting"
-  | "chunking"
-  | "indexing"
-  | "completed"
-  | "failed";
-type SourceIndexLifecycle = "idle" | "preparing" | "parsing" | "chunking" | "indexing" | "saving" | "completed" | "failed";
-
-const INDEXED_CHUNKS_SESSION_CACHE_KEY = "kalexam:indexed-chunks";
-
-function sourceTypeFromFileExtension(extension: string): StudySourceRecord["type"] {
-  const normalized = extension.toLowerCase().replace(".", "");
-  if (normalized === "pdf") return "pdf";
-  if (normalized === "docx") return "docx";
-  if (normalized === "ppt" || normalized === "pptx") return "ppt";
-  return "text";
-}
-
-function toContextSourceRecord(file: UploadedFile): StudySourceRecord {
-  return {
-    id: `uploaded:${file.name}:${file.url}`,
-    type: sourceTypeFromFileExtension(file.extension),
-    title: file.name,
-    status: "indexed",
-    enabled: true,
-    fileUrl: file.url,
-    chunkCount: 0,
-  };
-}
-
-function mergeSessionSources(base: StudySourceRecord[], contextFiles: UploadedFile[]): StudySourceRecord[] {
-  if (!contextFiles.length) {
-    return base;
-  }
-
-  const merged = [...base];
-  const existingKeys = new Set(base.map((source) => `${source.title.toLowerCase()}::${source.fileUrl ?? ""}`));
-
-  for (const file of contextFiles) {
-    const key = `${file.name.toLowerCase()}::${file.url}`;
-    if (!existingKeys.has(key)) {
-      merged.push(toContextSourceRecord(file));
-    }
-  }
-
-  return merged;
-}
-
-function buildChunkCountMap(
-  chunks: SourceIndexResponse["chunks"],
-): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const chunk of chunks) {
-    counts.set(chunk.sourceId, (counts.get(chunk.sourceId) ?? 0) + 1);
-  }
-  return counts;
-}
-
-function cacheIndexedChunksInSession(
-  strategyId: string,
-  chunks: SourceIndexResponse["chunks"],
-) {
-  if (typeof window === "undefined") {
-    return;
-  }
-
-  try {
-    sessionStorage.setItem(`${INDEXED_CHUNKS_SESSION_CACHE_KEY}:${strategyId}`, JSON.stringify({
-      cachedAt: Date.now(),
-      chunks,
-    }));
-  } catch {
-    // best effort cache fallback
-  }
-}
-
-async function syncSourceChunkCounts(
-  uid: string,
-  strategyId: string,
-  sources: SourceIndexResponse["sources"],
-  chunks: SourceIndexResponse["chunks"],
-) {
-  const counts = buildChunkCountMap(chunks);
-  for (const source of sources) {
-    const count = counts.get(source.id) ?? source.chunkCount ?? 0;
-    await updateStudySourceChunkCount(uid, strategyId, source.id, count);
-  }
-}
-
-function humanizeSourceError(raw: string): string {
-  const value = raw.toLowerCase();
-  if (value.includes("transcript") && (value.includes("disabled") || value.includes("unavailable"))) {
-    return "Video has no captions — generating AI study version…";
-  }
-  if (value.includes("timed out") || value.includes("abort")) {
-    return "Analyzing video structure is taking longer than expected. Please retry.";
-  }
-  if (value.includes("permission_denied")) {
-    return "Could not save source metadata. Please try again.";
-  }
-  if (value.includes("missing or insufficient permissions")) {
-    return "Could not save source metadata. Please try again.";
-  }
-  if (value.includes("invalid youtube")) {
-    return "This YouTube URL looks invalid. Please check and retry.";
-  }
-  return "Could not process this source right now. Please retry.";
-}
-
-function isPermissionError(raw: string): boolean {
-  const value = raw.toLowerCase();
-  return value.includes("permission_denied") || value.includes("missing or insufficient permissions");
-}
-
-async function readSourceIndexError(response: Response): Promise<string> {
-  const text = await response.text().catch(() => "");
-  if (!text) {
-    return `Server error ${response.status}`;
-  }
-
-  try {
-    const parsed = JSON.parse(text) as { error?: string; detail?: string };
-    return parsed.detail || parsed.error || `Server error ${response.status}`;
-  } catch {
-    return text;
-  }
-}
-
-function getModelCacheKey(payload: StudyModelPayload): string {
-  if (payload.modelType === "custom") {
-    return `custom:${payload.modelConfig.modelName || "custom-model"}`;
-  }
-
-  return "gemini";
-}
-
-function confidenceClass(confidence: TopicConfidence): string {
-  if (confidence === "high") return "bg-emerald-500/20 text-emerald-300";
-  if (confidence === "medium") return "bg-amber-500/20 text-amber-300";
-  return "bg-red-500/20 text-red-300";
-}
-
-async function readSseResponse<TPayload>(
-  response: Response,
-  onEvent: (event: StreamEnvelope<TPayload>) => void,
-): Promise<void> {
-  const stream = response.body;
-  if (!stream) {
-    throw new Error("Missing response stream");
-  }
-
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split("\n\n");
-    buffer = frames.pop() ?? "";
-
-    for (const frame of frames) {
-      const line = frame
-        .split("\n")
-        .find((entry) => entry.startsWith("data:"));
-
-      if (!line) {
-        continue;
-      }
-
-      const raw = line.slice(5).trim();
-      if (!raw) {
-        continue;
-      }
-
-      try {
-        const event = JSON.parse(raw) as StreamEnvelope<TPayload>;
-        onEvent(event);
-      } catch {
-        // ignore malformed chunk
-      }
-    }
-  }
-}
-
-function getSessionModel(strategyId: string, fallbackModelType: "gemini" | "custom"): StudyModelPayload {
-  if (fallbackModelType === "gemini") {
-    return { modelType: "gemini" };
-  }
-
-  if (typeof window === "undefined") {
-    return { modelType: "gemini" };
-  }
-
-  const raw = sessionStorage.getItem(`study-model:${strategyId}`);
-  if (!raw) {
-    return { modelType: "gemini" };
-  }
-
-  try {
-    const parsed = JSON.parse(raw) as Partial<StudyModelPayload>;
-    if (
-      parsed.modelType === "custom" &&
-      parsed.modelConfig?.baseUrl &&
-      parsed.modelConfig.apiKey &&
-      parsed.modelConfig.modelName
-    ) {
-      return {
-        modelType: "custom",
-        modelConfig: {
-          baseUrl: parsed.modelConfig.baseUrl,
-          apiKey: parsed.modelConfig.apiKey,
-          modelName: parsed.modelConfig.modelName,
-        },
-      };
-    }
-  } catch {
-    return { modelType: "gemini" };
-  }
-
-  return { modelType: "gemini" };
-}
-
-function formatExamTimeRemaining(examDate: string | null, fallbackHours: number | undefined): string {
-  if (examDate) {
-    const examAt = new Date(examDate).getTime();
-    if (!Number.isNaN(examAt)) {
-      const hours = Math.max(0, Math.round((examAt - Date.now()) / (1000 * 60 * 60)));
-      if (hours <= 48) {
-        return `${hours}h`;
-      }
-      return `${Math.round(hours / 24)}d`;
-    }
-  }
-
-  if (typeof fallbackHours === "number" && Number.isFinite(fallbackHours)) {
-    return `${Math.max(0, Math.round(fallbackHours))}h`;
-  }
-
-  return "unknown";
-}
 
 export default function StudyTopicPage() {
   return (
@@ -549,1092 +103,190 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
   const { user } = useAuth();
 
   const strategyId = searchParams.get("id");
+  const uid = user?.uid;
 
-  const [strategy, setStrategy] = useState<StrategyResult | null>(null);
-  const [topic, setTopic] = useState<StudyTopic | null>(null);
-  const [studyData, setStudyData] = useState<TopicStudyApiResponse | null>(null);
-  const [modelPayload, setModelPayload] = useState<StudyModelPayload>({ modelType: "gemini" });
+  const [lastFirestoreError, setLastFirestoreError] = useState<string | null>(null);
+  const [sourceTruthVersion, setSourceTruthVersion] = useState(0);
   const [completed, setCompleted] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
-  const [recentStrategies, setRecentStrategies] = useState<Array<{ id: string; createdAt?: string; topicCount?: number; coverage?: string }>>([]);
-  const [contextFiles, setContextFiles] = useState<UploadedFile[]>([]);
-  const topicOpenedAtRef = useRef<number | null>(null);
-  const [sessionExamDate, setSessionExamDate] = useState<string | null>(null);
-  const [topicCompletionMap, setTopicCompletionMap] = useState<Record<string, boolean>>({});
 
-  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
-  const [asking, setAsking] = useState(false);
-  const chatEndRef = useRef<HTMLDivElement>(null);
-  const [quickActions, setQuickActions] = useState<QuickActionState>({
-    difference: { loading: false, content: "" },
-    example: { loading: false, content: "" },
-    examQuestion: { loading: false, content: "" },
-    explainSimply: { loading: false, content: "" },
+  const showErrorToast = useCallback((context: string, rawError: unknown) => {
+    const classified = classifyFirestoreError(rawError);
+    const entry = ERROR_TAXONOMY[classified.code];
+    console.error(`[study-page] ${context} failed:`, rawError);
+    setLastFirestoreError(entry.message);
+    toast.error(entry.message, {
+      description: entry.action,
+      duration: 8000,
+    });
+  }, []);
+
+  const showResultToast = useCallback(<T,>(context: string, result: FirestoreResult<T>) => {
+    if (result.success) {
+      return;
+    }
+    const entry = ERROR_TAXONOMY[result.code];
+    console.error(`[study-page] ${context} failed:`, result.error);
+    setLastFirestoreError(entry.message);
+    toast.error(entry.message, {
+      description: entry.action,
+      duration: 8000,
+    });
+  }, []);
+
+  const onClearLastError = useCallback(() => {
+    setLastFirestoreError(null);
+  }, []);
+
+  const {
+    modelPayload,
+    setModelPayload,
+    getAuthHeaders,
+  } = useModelSelection();
+
+  const {
+    strategy,
+    topic,
+    studyData,
+    loading,
+    recoveryMessage,
+    recentStrategies,
+    contextFiles,
+    sessionExamDate,
+    topicCompletionMap: sessionTopicCompletionMap,
+    setStudyData,
+    topicOpenedAtRef,
+    activeChapter,
+    nextFlow,
+    topicProgressLabel,
+  } = useStudySession({
+    uid,
+    strategyId,
+    topicSlug,
+    sourceTruthVersion,
+    setModelPayload,
+    showErrorToast,
+    showResultToast,
+    completed,
+    getAuthHeaders,
   });
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chatHistory]);
+
+  const {
+    globalProgress,
+    handleMarkCompleted,
+  } = useTopicProgress({
+    uid,
+    strategyId,
+    topic,
+    strategy,
+    initialCompletionMap: sessionTopicCompletionMap,
+    topicOpenedAtRef,
+    showErrorToast,
+    showResultToast,
+    completed,
+    setCompleted,
+  });
+
+  const onSourceContentRefresh = useCallback((data: TopicStudyApiResponse) => {
+    setStudyData(data);
+  }, [setStudyData]);
 
   const [expandedOriginalQuestions, setExpandedOriginalQuestions] = useState<Record<string, boolean>>({});
   const [learnedItems, setLearnedItems] = useState<Record<string, { loading: boolean; content?: LearnItemApiResponse; error?: string }>>({});
   const [microQuizzes, setMicroQuizzes] = useState<Record<string, { loading: boolean; questions?: MicroQuizQuestion[]; citations?: SourceCitation[]; error?: string; attempted?: boolean; score?: number }>>({});
-  const [examMode, setExamMode] = useState<ExamModeApiResponse | null>(null);
-  const [examModeLoading, setExamModeLoading] = useState(false);
-  const [mobileChatOpen, setMobileChatOpen] = useState(false);
-  const [sourceTruthVersion, setSourceTruthVersion] = useState(0);
-  const [sources, setSources] = useState<StudySourceRecord[]>([]);
-  const [sourceAddStatus, setSourceAddStatus] = useState<SourceAddStatus>("idle");
-  const sourcesBackfillAttemptedRef = useRef(false);
-  const [, setSourceIndexLifecycle] = useState<SourceIndexLifecycle>("idle");
 
-  const getAuthHeaders = useCallback(async () => {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    };
-
-    if (user) {
-      const token = await user.getIdToken();
-      headers.Authorization = `Bearer ${token}`;
-    }
-
-    return headers;
-  }, [user]);
-
-  const setIndexLifecycle = useCallback((state: SourceIndexLifecycle) => {
-    setSourceIndexLifecycle(state);
-    console.info("[sources:index-lifecycle]", state);
-  }, []);
-
-  function mapRecentStrategies(items: Awaited<ReturnType<typeof listRecentStrategies>>) {
-    return items.map((item) => {
-      const created = item.data.createdAt?.toDate?.();
-      return {
-        id: item.id,
-        createdAt: created ? created.toLocaleDateString() : undefined,
-        topicCount: "topics" in item.data.strategy ? item.data.strategy.topics.length : undefined,
-        coverage:
-          "strategySummary" in item.data.strategy
-            ? item.data.strategy.strategySummary.estimatedCoverage
-            : item.data.strategy.estimatedCoverage,
-      };
-    });
-  }
-
-  useEffect(() => {
-    async function load() {
-      if (!user) {
-        return;
-      }
-
-      if (!strategyId) {
-        const recent = await listRecentStrategies(user.uid, 5);
-        setRecentStrategies(mapRecentStrategies(recent));
-        setRecoveryMessage("Study context is missing. Open a recent session or create a new one.");
-        setLoading(false);
-        return;
-      }
-
-      const stored = await getStrategyById(user.uid, strategyId);
-      if (!stored) {
-        const recent = await listRecentStrategies(user.uid, 5);
-        setRecentStrategies(mapRecentStrategies(recent));
-        setRecoveryMessage("This session could not be found. Open a recent session or create a new one.");
-        setLoading(false);
-        return;
-      }
-
-      const modelLabel = stored.modelType === "custom" ? "Custom Model" : "Gemini";
-      const normalized = normalizeStrategyResult(stored.strategy, stored.hoursLeft, modelLabel);
-      const selectedTopic = normalized.topics.find((item) => item.slug === topicSlug);
-
-      if (!selectedTopic) {
-        const recent = await listRecentStrategies(user.uid, 5);
-        setRecentStrategies(mapRecentStrategies(recent));
-        setRecoveryMessage("This topic is not available in the selected session.");
-        setLoading(false);
-        return;
-      }
-
-      const resolvedModel = getSessionModel(strategyId, stored.modelType);
-      setModelPayload(resolvedModel);
-      setStrategy(normalized);
-      setTopic(selectedTopic);
-      setCompleted(Boolean(stored.studyProgress?.[topicSlug]?.completed));
-      setRecoveryMessage(null);
-
-      const initialTopicCompletion = normalized.topics.reduce<Record<string, boolean>>((accumulator, item) => {
-        accumulator[item.slug] = Boolean(stored.studyProgress?.[item.slug]?.completed);
-        return accumulator;
-      }, {});
-
-      const session = await getStudySessionByStrategyId(user.uid, strategyId);
-      if (session) {
-        setSessionExamDate(session.data.examDate ?? null);
-
-        for (const [slug, progress] of Object.entries(session.data.topicProgress ?? {})) {
-          initialTopicCompletion[slug] = progress?.status === "completed";
-        }
-      }
-
-      setTopicCompletionMap(initialTopicCompletion);
-
-      const allFiles = [
-        ...stored.syllabusFiles,
-        ...stored.studyMaterialFiles,
-        ...stored.previousPaperFiles,
-      ];
-      setContextFiles(allFiles);
-
-      const cacheEntry = stored.studyCache?.[topicSlug];
-      const expectedSignature = `${STUDY_CACHE_SCHEMA_VERSION}:${selectedTopic.slug}:${allFiles.map((file) => file.url).join("|")}:source-truth:${sourceTruthVersion}`;
-      const cached =
-        cacheEntry &&
-        cacheEntry.signature === expectedSignature &&
-        cacheEntry.schemaVersion === STUDY_CACHE_SCHEMA_VERSION &&
-        !isFallbackLikeTopicPayload(cacheEntry.content)
-          ? cacheEntry.content
-          : null;
-
-      if (cached) {
-        setStudyData(cached);
-        void recordAiTelemetryInSession(user.uid, strategyId, {
-          taskType: "topic_description",
-          modelUsed: "cache",
-          latencyMs: 0,
-          cacheHit: true,
-          fallbackTriggered: false,
-        });
-        setLoading(false);
-        return;
-      }
-
-      const strategyHoursLeft =
-        "strategySummary" in stored.strategy
-          ? stored.strategy.strategySummary?.hoursLeft
-          : undefined;
-      const examTimeRemaining = formatExamTimeRemaining(
-        session?.data.examDate ?? null,
-        strategyHoursLeft,
-      );
-
-      const response = await fetch("/api/study/topic", {
-        method: "POST",
-        headers: await getAuthHeaders(),
-        body: JSON.stringify({
-          topic: selectedTopic.title,
-          priority: selectedTopic.priority,
-          outlineOnly: false,
-          files: allFiles,
-          currentChapter: selectedTopic.chapterTitle,
-          examTimeRemaining,
-          studyMode: "learn",
-          examMode: false,
-          userIntent: "topic overview and exam-focused summary",
-          userId: user.uid,
-          strategyId,
-          ...resolvedModel,
-        }),
-      });
-
-      if (!response.ok) {
-        setStudyData({
-          whatToLearn: [],
-          explanation: {
-            concept: selectedTopic.title,
-            simpleExplanation: FALLBACK_MESSAGE,
-            example: "No matching example found.",
-            examTip: "Upload more topic-relevant material.",
-          },
-          keyExamPoints: [],
-          confidence: "low",
-          estimatedTime: selectedTopic.estimatedTime,
-          sourceRefs: [],
-          materialCoverage: 0,
-          lowMaterialConfidence: true,
-        });
-        setLoading(false);
-        return;
-      }
-
-      const apiData = (await response.json()) as TopicStudyApiResponse;
-      setStudyData(apiData);
-      if (apiData.routingMeta) {
-        void recordAiTelemetryInSession(user.uid, strategyId, {
-          taskType: apiData.routingMeta.taskType,
-          modelUsed: apiData.routingMeta.modelUsed,
-          latencyMs: apiData.routingMeta.latencyMs,
-          cacheHit: false,
-          fallbackTriggered: apiData.routingMeta.fallbackTriggered,
-          fallbackReason: apiData.routingMeta.fallbackReason,
-        });
-      }
-      setLoading(false);
-
-      try {
-        await saveStudyTopicCache(user.uid, strategyId, topicSlug, {
-          signature: expectedSignature,
-          schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
-          generatedAt: new Date().toISOString(),
-          content: apiData,
-        });
-      } catch {
-        // best-effort cache
-      }
-    }
-
-    void load();
-  }, [strategyId, topicSlug, user, getAuthHeaders, sourceTruthVersion]);
-
-  useEffect(() => {
-    if (!user || !strategyId || !topic) {
-      return;
-    }
-
-    topicOpenedAtRef.current = Date.now();
-    void markTopicLearningInSession(user.uid, strategyId, topic.slug);
-  }, [topic, strategyId, user]);
-
-  useEffect(() => {
-    return () => {
-      if (!user || !strategyId || !topic || completed) {
-        return;
-      }
-
-      const openedAt = topicOpenedAtRef.current;
-      if (!openedAt) {
-        return;
-      }
-
-      const elapsedSeconds = Math.max(0, Math.round((Date.now() - openedAt) / 1000));
-      if (elapsedSeconds <= 40) {
-        void markTopicSkippedInSession(user.uid, strategyId, topic.slug);
-      }
-    };
-  }, [completed, strategyId, topic, user]);
-
-  useEffect(() => {
-    async function loadSources() {
-      if (!user || !strategyId) {
-        return;
-      }
-
-      try {
-        const loaded = await listStudySources(user.uid, strategyId);
-        setSources(mergeSessionSources(loaded, contextFiles));
-      } catch {
-        setSources(mergeSessionSources([], contextFiles));
-      }
-    }
-
-    void loadSources();
-  }, [contextFiles, strategyId, user]);
-
-  useEffect(() => {
-    async function backfillSources() {
-      if (!user || !strategyId) {
-        return;
-      }
-      if (sourcesBackfillAttemptedRef.current) {
-        return;
-      }
-      if (sources.length > 0) {
-        sourcesBackfillAttemptedRef.current = true;
-        return;
-      }
-      if (!contextFiles.length) {
-        return;
-      }
-
-      sourcesBackfillAttemptedRef.current = true;
-
-      // Fetch existing Firestore sources to preserve YouTube URLs during backfill
-      const existingSources = await listStudySources(user.uid, strategyId);
-      const existingYoutubeUrls = existingSources
-        .filter((s) => s.type === "youtube" && s.youtubeUrl && s.status !== "error")
-        .map((s) => s.youtubeUrl!);
-
-      const toastId = toast.loading("Indexing your uploaded files…");
-      let attempts = 0;
-      const maxRetries = 1;
-      let indexed = false;
-      let lastErrorMessage = "Could not index uploaded files";
-
-      while (!indexed && attempts <= maxRetries) {
-        attempts += 1;
-
-        if (attempts > 1) {
-          toast.message("Could not index files. Retrying automatically…", { id: toastId });
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
-
-        try {
-          setIndexLifecycle("preparing");
-          setIndexLifecycle("parsing");
-          const response = await fetch("/api/sources/index", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              files: contextFiles,
-              syllabusTextInput: "",
-              youtubeUrls: existingYoutubeUrls,
-              websiteUrls: [],
-            }),
-          });
-
-          if (!response.ok) {
-            throw new Error(await readSourceIndexError(response));
-          }
-
-          const payload = (await response.json()) as SourceIndexResponse;
-          setIndexLifecycle("chunking");
-
-          if (!payload.chunks.length) {
-            throw new Error("Parser produced zero chunks");
-          }
-
-          setIndexLifecycle("saving");
-          try {
-            for (const source of payload.sources) {
-              await upsertStudySource(user.uid, strategyId, {
-                id: source.id,
-                type: source.type,
-                title: source.title,
-                status: source.status,
-                enabled: source.enabled,
-                fileUrl: source.fileUrl,
-                youtubeUrl: source.youtubeUrl,
-                websiteUrl: source.websiteUrl,
-                videoId: source.videoId,
-                aiGeneratedTranscript: source.aiGeneratedTranscript,
-                transcriptSource: source.transcriptSource,
-                videoLanguage: source.videoLanguage,
-                translatedToEnglish: source.translatedToEnglish,
-                chunkCount: source.chunkCount,
-                errorMessage: source.errorMessage,
-              });
-            }
-
-            setIndexLifecycle("indexing");
-            try {
-              await replaceIndexedChunks(
-                user.uid,
-                strategyId,
-                payload.chunks.map((chunk) => ({
-                  sourceId: chunk.sourceId,
-                  text: chunk.text,
-                  sourceType: chunk.sourceType,
-                  sourceName: chunk.sourceName,
-                  sourceYear: chunk.sourceYear,
-                  section: chunk.section,
-                })),
-              );
-            } catch (chunkError) {
-              const chunkMessage = chunkError instanceof Error ? chunkError.message : "Index write failed";
-              if (isPermissionError(chunkMessage)) {
-                throw new Error(chunkMessage);
-              }
-
-              cacheIndexedChunksInSession(strategyId, payload.chunks);
-              toast.warning("Index writes failed — using session cache fallback", {
-                id: toastId,
-                description: "Sources remain usable in this session.",
-              });
-            }
-
-            try {
-              await syncSourceChunkCounts(user.uid, strategyId, payload.sources, payload.chunks);
-            } catch (syncError) {
-              const syncMessage = syncError instanceof Error ? syncError.message : "Chunk count sync failed";
-              if (isPermissionError(syncMessage)) {
-                throw new Error(syncMessage);
-              }
-            }
-          } catch (writeError) {
-            const writeMessage = writeError instanceof Error ? writeError.message : "Could not save source metadata";
-            throw new Error(`Could not save indexed sources: ${writeMessage}`);
-          }
-
-          setIndexLifecycle("completed");
-          const loaded = await listStudySources(user.uid, strategyId);
-          const merged = mergeSessionSources(loaded, contextFiles);
-          setSources(merged);
-          toast.success("Sources indexed", {
-            id: toastId,
-            description: `${merged.length} source${merged.length === 1 ? "" : "s"} ready`,
-          });
-          indexed = true;
-        } catch (error) {
-          lastErrorMessage = error instanceof Error ? error.message : "Could not index uploaded files";
-          setIndexLifecycle("failed");
-        }
-      }
-
-      if (!indexed) {
-        toast.error("Could not index files. Retrying automatically…", {
-          id: toastId,
-          description: `${humanizeSourceError(lastErrorMessage)} Using direct file parsing fallback. Study session still works.`,
-        });
-        setSources(mergeSessionSources([], contextFiles));
-      }
-    }
-
-    void backfillSources();
-  }, [contextFiles, setIndexLifecycle, sources.length, strategyId, user]);
-
-  const handleToggleSource = useCallback(async (sourceId: string, enabled: boolean) => {
-    if (!user || !strategyId || !topic) {
-      return;
-    }
-
-    setSources((current) =>
-      current.map((item) => (item.id === sourceId ? { ...item, enabled } : item)),
-    );
-
-    try {
-      await setStudySourceEnabled(user.uid, strategyId, sourceId, enabled);
-      setSourceTruthVersion((current) => current + 1);
-      setChatHistory([]);
-      setQuickActions({
-        difference: { loading: false, content: "" },
-        example: { loading: false, content: "" },
-        examQuestion: { loading: false, content: "" },
-        explainSimply: { loading: false, content: "" },
-      });
-      setLearnedItems({});
-      setMicroQuizzes({});
-      setExamMode(null);
-      setExpandedOriginalQuestions({});
-      setMobileChatOpen(false);
-
-      if (contextFiles.length) {
-        const examTimeRemaining = formatExamTimeRemaining(sessionExamDate, strategy?.strategySummary?.hoursLeft);
-        const refreshed = await fetch("/api/study/topic", {
-          method: "POST",
-          headers: await getAuthHeaders(),
-          body: JSON.stringify({
-            topic: topic.title,
-            priority: topic.priority,
-            outlineOnly: false,
-            files: contextFiles,
-            currentChapter: topic.chapterTitle,
-            examTimeRemaining,
-            studyMode: "learn",
-            examMode: false,
-            userIntent: "topic overview and exam-focused summary",
-            userId: user.uid,
-            strategyId,
-            ...modelPayload,
-          }),
-        });
-
-        if (refreshed.ok) {
-          const refreshedData = (await refreshed.json()) as TopicStudyApiResponse;
-          setStudyData(refreshedData);
-        }
-      }
-
-      toast.info("Sources updated — all content refreshed.");
-    } catch {
-      setSources((current) =>
-        current.map((item) => (item.id === sourceId ? { ...item, enabled: !enabled } : item)),
-      );
-    }
-  }, [user, strategyId, topic, contextFiles, sessionExamDate, strategy, modelPayload, getAuthHeaders]);
-
-  const handleRemoveSource = useCallback(async (sourceId: string) => {
-    if (!user || !strategyId) {
-      return;
-    }
-
-    setSources((prev) => {
-      const previous = prev;
-      void (async () => {
-        try {
-          await removeStudySource(user.uid, strategyId, sourceId);
-        } catch {
-          setSources(previous);
-        }
-      })();
-      return prev.filter((item) => item.id !== sourceId);
-    });
-  }, [user, strategyId]);
-
-  const handleAddSourceFromUrl = useCallback(async (url: string, attempt = 0) => {
-    if (!user || !strategyId) {
-      return;
-    }
-
-    const raw = url.trim();
-    if (!raw) {
-      return;
-    }
-
-    const isHttp = raw.startsWith("http://") || raw.startsWith("https://");
-    const isYouTube = isHttp && (raw.includes("youtube.com") || raw.includes("youtu.be"));
-    const youtubeProgressToastId = isYouTube ? toast.loading("Fetching transcript…") : undefined;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30_000);
-
-    setSourceAddStatus("validating");
-    try {
-      setSourceAddStatus(isYouTube ? "fetching-transcript" : "fetching");
-      if (youtubeProgressToastId) {
-        toast.message("Fetching transcript…", { id: youtubeProgressToastId });
-      }
-      const response = await fetch("/api/sources/index", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          files: [],
-          syllabusTextInput: isHttp ? "" : raw,
-          youtubeUrls: isYouTube ? [raw] : [],
-          websiteUrls: isHttp && !isYouTube ? [raw] : [],
-        }),
-      });
-
-      clearTimeout(timeout);
-
-      if (!response.ok) {
-        const msg = humanizeSourceError(await readSourceIndexError(response));
-        if (attempt < 1) {
-          toast.message("Could not index files. Retrying automatically…", { description: msg });
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          return handleAddSourceFromUrl(raw, attempt + 1);
-        }
-        toast.error("Could not add source", { description: msg });
-        setSourceAddStatus("failed");
-        setTimeout(() => setSourceAddStatus("idle"), 3000);
-        return;
-      }
-
-      setSourceAddStatus(isYouTube ? "fetching-metadata" : "extracting");
-      if (youtubeProgressToastId) {
-        toast.message("Analyzing video structure…", { id: youtubeProgressToastId });
-      }
-      setSourceAddStatus("indexing");
-      if (youtubeProgressToastId) {
-        toast.message("Indexing…", { id: youtubeProgressToastId });
-      }
-      const payload = (await response.json()) as SourceIndexResponse;
-
-      const usedAiReconstruction = payload.sources.some(
-        (source) => source.type === "youtube" && source.status === "indexed" &&
-          (source.transcriptSource === "ai-reconstructed" || source.aiGeneratedTranscript),
-      );
-      if (isYouTube && usedAiReconstruction) {
-        setSourceAddStatus("ai-reconstruction");
-        if (youtubeProgressToastId) {
-          toast.message("Building study notes from video…", { id: youtubeProgressToastId });
-        }
-      }
-
-      setSourceAddStatus("chunking");
-
-      if (!payload.chunks.length) {
-        throw new Error("Parser produced zero chunks");
-      }
-
-      // Warn about any individual source errors
-      for (const source of payload.sources) {
-        if (source.status === "error" && source.errorMessage) {
-          toast.warning(source.title || "Source error", { description: source.errorMessage });
-        }
-      }
-
-      const goodSources = payload.sources.filter((s) => s.status !== "error");
-      if (!goodSources.length) {
-        if (attempt < 1) {
-          toast.message("Could not index files. Retrying automatically…");
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          return handleAddSourceFromUrl(raw, attempt + 1);
-        }
-        setSourceAddStatus("failed");
-        setTimeout(() => setSourceAddStatus("idle"), 3000);
-        return;
-      }
-
-      if (isYouTube && usedAiReconstruction) {
-        toast.message("Video has no captions — generating AI study version…", {
-          id: youtubeProgressToastId,
-        });
-      }
-
-      try {
-        for (const source of payload.sources) {
-          await upsertStudySource(user.uid, strategyId, {
-            id: source.id,
-            type: source.type,
-            title: source.title,
-            status: source.status,
-            enabled: source.enabled,
-            fileUrl: source.fileUrl,
-            youtubeUrl: source.youtubeUrl,
-            websiteUrl: source.websiteUrl,
-            videoId: source.videoId,
-            aiGeneratedTranscript: source.aiGeneratedTranscript,
-            transcriptSource: source.transcriptSource,
-            videoLanguage: source.videoLanguage,
-            translatedToEnglish: source.translatedToEnglish,
-            chunkCount: source.chunkCount,
-            errorMessage: source.errorMessage,
-          });
-        }
-
-        try {
-          await appendIndexedChunks(
-            user.uid,
-            strategyId,
-            payload.chunks.map((chunk) => ({
-              sourceId: chunk.sourceId,
-              text: chunk.text,
-              sourceType: chunk.sourceType,
-              sourceName: chunk.sourceName,
-              sourceYear: chunk.sourceYear,
-              section: chunk.section,
-            })),
-          );
-        } catch (chunkError) {
-          const chunkMessage = chunkError instanceof Error ? chunkError.message : "Index write failed";
-          if (isPermissionError(chunkMessage)) {
-            throw new Error(chunkMessage);
-          }
-
-          cacheIndexedChunksInSession(strategyId, payload.chunks);
-          toast.warning("Index writes failed — using session cache fallback", {
-            id: youtubeProgressToastId,
-            description: "Source is still available for this session.",
-          });
-        }
-
-        try {
-          await syncSourceChunkCounts(user.uid, strategyId, payload.sources, payload.chunks);
-        } catch (syncError) {
-          const syncMessage = syncError instanceof Error ? syncError.message : "Chunk count sync failed";
-          if (isPermissionError(syncMessage)) {
-            throw new Error(syncMessage);
-          }
-        }
-      } catch (writeError) {
-        const message = writeError instanceof Error ? humanizeSourceError(writeError.message) : "Could not save source metadata";
-        toast.error("Could not save source data", {
-          id: youtubeProgressToastId,
-          description: message,
-        });
-        setSourceAddStatus("failed");
-        setTimeout(() => setSourceAddStatus("idle"), 3000);
-        return;
-      }
-
-      const refreshed = await listStudySources(user.uid, strategyId);
-      setSources(mergeSessionSources(refreshed, contextFiles));
-      setSourceTruthVersion((current) => current + 1);
-      setChatHistory([]);
-      setQuickActions({
-        difference: { loading: false, content: "" },
-        example: { loading: false, content: "" },
-        examQuestion: { loading: false, content: "" },
-        explainSimply: { loading: false, content: "" },
-      });
-      setLearnedItems({});
-      setMicroQuizzes({});
-      setExamMode(null);
-      setExpandedOriginalQuestions({});
-      setSourceAddStatus("completed");
-      toast.success("Source added", {
-        id: youtubeProgressToastId,
-        description: goodSources[0]?.title ?? "Ready to use in your study session",
-      });
-      setTimeout(() => setSourceAddStatus("idle"), 2000);
-    } catch (err) {
-      clearTimeout(timeout);
-      const isAbort = err instanceof Error && err.name === "AbortError";
-      if (attempt < 1) {
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-        return handleAddSourceFromUrl(raw, attempt + 1);
-      }
-      toast.error(
-        isYouTube ? "Could not process this video" : "Could not add source",
-        {
-          id: youtubeProgressToastId,
-          description: isAbort
-            ? "Building study notes from video took too long. Please retry."
-            : (isYouTube
-              ? "All processing methods failed for this video. Please try a different URL."
-              : err instanceof Error
-                ? humanizeSourceError(err.message)
-                : "Could not process this source right now. Please retry."),
-        },
-      );
-      setSourceAddStatus("failed");
-      setTimeout(() => setSourceAddStatus("idle"), 3000);
-    }
-  }, [contextFiles, strategyId, user]);
-
-  const activeChapter = useMemo(() => {
-    if (!strategy || !topic) {
-      return null;
-    }
-
-    return (
-      strategy.chapters.find((chapter) =>
-        chapter.topics.some((chapterTopic) => chapterTopic.slug === topic.slug)
-      ) ?? null
-    );
-  }, [strategy, topic]);
-
-  const nextFlow = useMemo(() => {
-    if (!strategy || !topic || !activeChapter) {
-      return {
-        nextTopicInChapter: null as StudyTopic | null,
-        nextChapterStart: null as StudyTopic | null,
-      };
-    }
-
-    const chapterTopics = activeChapter.topics;
-    const topicIndex = chapterTopics.findIndex((item) => item.slug === topic.slug);
-    const nextTopicInChapter = topicIndex >= 0 ? chapterTopics[topicIndex + 1] ?? null : null;
-
-    const sortedChapters = [...strategy.chapters].sort((a, b) => a.chapterNumber - b.chapterNumber);
-    const currentChapterIndex = sortedChapters.findIndex((item) => item.chapterNumber === activeChapter.chapterNumber);
-    const nextChapterStart =
-      currentChapterIndex >= 0
-        ? sortedChapters
-            .slice(currentChapterIndex + 1)
-            .find((chapter) => chapter.topics.length > 0)
-            ?.topics[0] ?? null
-        : null;
-
-    return { nextTopicInChapter, nextChapterStart };
-  }, [activeChapter, strategy, topic]);
-
-  const topicProgressLabel = useMemo(() => {
-    if (!activeChapter || !topic) {
-      return null;
-    }
-
-    const chapterTopics = activeChapter.topics;
-    const index = chapterTopics.findIndex((item) => item.slug === topic.slug);
-    if (index < 0) {
-      return null;
-    }
-
-    return `Topic ${index + 1} / ${chapterTopics.length}`;
-  }, [activeChapter, topic]);
-
-  const globalProgress = useMemo(() => {
-    if (!strategy) return { completed: 0, total: 0, percent: 0 };
-    const total = strategy.topics.length;
-    const completedCount = Object.values(topicCompletionMap).filter(Boolean).length;
-    return {
-      completed: completedCount,
-      total,
-      percent: total ? Math.round((completedCount / total) * 100) : 0,
-    };
-  }, [strategy, topicCompletionMap]);
-
-  async function runQuickAction(action: QuickActionKey) {
-    if (!strategyId || !topic || !user) {
-      return;
-    }
-
-    const actionPrompt: Record<QuickActionKey, string> = {
-      difference: `What is the most exam-relevant difference in ${topic.title}?`,
-      example: `Give one concise example for ${topic.title} that helps in exams.`,
-      examQuestion: `Generate one likely exam question from ${topic.title} with a short ideal answer outline.`,
-      explainSimply: `Explain ${topic.title} in very simple revision-note style for last-minute prep.`,
-    };
-
-    setQuickActions((current) => ({
-      ...current,
-      [action]: {
-        ...current[action],
-        loading: true,
-      },
-    }));
-
-    const stored = await getStrategyById(user.uid, strategyId);
-    if (!stored) {
-      setQuickActions((current) => ({
-        ...current,
-        [action]: { ...current[action], loading: false, content: FALLBACK_MESSAGE, confidence: "low" },
-      }));
-      return;
-    }
-
-    try {
-      const examTimeRemaining = formatExamTimeRemaining(sessionExamDate, strategy?.strategySummary?.hoursLeft);
-      const response = await fetch("/api/study/ask", {
-        method: "POST",
-        headers: await getAuthHeaders(),
-        body: JSON.stringify({
-          topic: topic.title,
-          question: actionPrompt[action],
-          files: [...stored.syllabusFiles, ...stored.studyMaterialFiles, ...stored.previousPaperFiles],
-          history: [],
-          currentChapter: activeChapter?.chapterTitle ?? topic.chapterTitle,
-          examTimeRemaining,
-          studyMode: "quick_action",
-          examMode: false,
-          userIntent: action,
-          userId: user.uid,
-          strategyId,
-          ...modelPayload,
-        }),
-      });
-
-      if (!response.ok) {
-        setQuickActions((current) => ({
-          ...current,
-          [action]: { ...current[action], loading: false, content: FALLBACK_MESSAGE, confidence: "low" },
-        }));
-        return;
-      }
-
-      const data = (await response.json()) as TopicAskApiResponse;
-      if (data.routingMeta) {
-        void recordAiTelemetryInSession(user.uid, strategyId, {
-          taskType: data.routingMeta.taskType,
-          modelUsed: data.routingMeta.modelUsed,
-          latencyMs: data.routingMeta.latencyMs,
-          cacheHit: false,
-          fallbackTriggered: data.routingMeta.fallbackTriggered,
-          fallbackReason: data.routingMeta.fallbackReason,
-        });
-      }
-      setQuickActions((current) => ({
-        ...current,
-        [action]: {
-          loading: false,
-          content: data.answer,
-          confidence: data.confidence,
-        },
-      }));
-    } catch {
-      setQuickActions((current) => ({
-        ...current,
-        [action]: { ...current[action], loading: false, content: FALLBACK_MESSAGE, confidence: "low" },
-      }));
-    }
-  }
-
-  const handleAsk = useCallback(async (overrideQuestion?: string) => {
-    const resolvedQuestion = (overrideQuestion ?? "").trim();
-
-    if (!strategyId || !topic || !resolvedQuestion || !user) {
-      return;
-    }
-
-    const userMessage: ChatMessage = {
-      id: `${Date.now()}-user`,
-      role: "user",
-      content: resolvedQuestion,
-    };
-
-    setChatHistory((current) => [...current, userMessage]);
-    setAsking(true);
-
-    const stored = await getStrategyById(user.uid, strategyId);
-    if (!stored) {
-      setAsking(false);
-      return;
-    }
-
-    const fileSignature = `${STUDY_CACHE_SCHEMA_VERSION}:${[
-      ...stored.syllabusFiles,
-      ...stored.studyMaterialFiles,
-      ...stored.previousPaperFiles,
-    ]
-      .map((file) => file.url)
-      .join("|")}:source-truth:${sourceTruthVersion}`;
-
-    const modelKey = getModelCacheKey(modelPayload);
-    const cacheKey = `${topic.slug}:${resolvedQuestion}:${modelKey}:source-truth:${sourceTruthVersion}`;
-
-    const cachedChat = await getChatCacheFromSession(
-      user.uid,
-      strategyId,
-      cacheKey,
-      fileSignature,
-      STUDY_CACHE_SCHEMA_VERSION,
-    );
-
-    if (cachedChat && !isFallbackLikeChatPayload(cachedChat)) {
-      setChatHistory((current) => [
-        ...current,
-        {
-          id: `${Date.now()}-assistant`,
-          role: "assistant",
-          content: cachedChat.answer,
-          confidence: cachedChat.confidence,
-          citations: cachedChat.citations as SourceCitation[],
-          usedVideoContext: cachedChat.usedVideoContext,
-        },
-      ]);
-      void recordAiTelemetryInSession(user.uid, strategyId, {
-        taskType: "chat_follow_up",
-        modelUsed: cachedChat.model ?? "cache",
-        latencyMs: 0,
-        cacheHit: true,
-        fallbackTriggered: false,
-        usedVideoContext: Boolean(cachedChat.usedVideoContext),
-      });
-      setAsking(false);
-      return;
-    }
-
-    try {
-      const examTimeRemaining = formatExamTimeRemaining(sessionExamDate, strategy?.strategySummary?.hoursLeft);
-      const response = await fetch("/api/study/ask", {
-        method: "POST",
-        headers: await getAuthHeaders(),
-        body: JSON.stringify({
-          topic: topic.title,
-          question: resolvedQuestion,
-          files: [...stored.syllabusFiles, ...stored.studyMaterialFiles, ...stored.previousPaperFiles],
-          history: [...chatHistory, userMessage]
-            .slice(-8)
-            .map((message) => ({ role: message.role, content: message.content })),
-          currentChapter: activeChapter?.chapterTitle ?? topic.chapterTitle,
-          examTimeRemaining,
-          studyMode: "chat",
-          examMode: false,
-          userIntent: resolvedQuestion,
-          userId: user.uid,
-          strategyId,
-          stream: true,
-          ...modelPayload,
-        }),
-      });
-
-      if (!response.ok) {
-        setChatHistory((current) => [
-          ...current,
-          { id: `${Date.now()}-assistant`, role: "assistant", content: FALLBACK_MESSAGE, confidence: "low" },
-        ]);
-        return;
-      }
-
-      const isSse = response.headers.get("content-type")?.includes("text/event-stream");
-      const assistantId = `${Date.now()}-assistant`;
-      let streamedAnswer = "";
-      let data: TopicAskApiResponse | null = null;
-
-      setChatHistory((current) => [
-        ...current,
-        {
-          id: assistantId,
-          role: "assistant",
-          content: "",
-          confidence: "low",
-          citations: [],
-        },
-      ]);
-
-      if (isSse) {
-        await readSseResponse<TopicAskApiResponse>(response, (event) => {
-          if (event.type === "delta" && event.chunk) {
-            streamedAnswer += event.chunk;
-            setChatHistory((current) =>
-              current.map((message) =>
-                message.id === assistantId
-                  ? {
-                      ...message,
-                      content: streamedAnswer,
-                    }
-                  : message,
-              ),
-            );
-            return;
-          }
-
-          if (event.type === "done" && event.payload) {
-            data = event.payload;
-          }
-        });
-      } else {
-        data = (await response.json()) as TopicAskApiResponse;
-      }
-
-      const finalData: TopicAskApiResponse = data ?? {
-        answer: streamedAnswer || FALLBACK_MESSAGE,
-        confidence: "low",
-        citations: [],
-        usedVideoContext: false,
-      };
-
-      const fullAnswer = finalData.answer?.trim() ? finalData.answer : streamedAnswer || FALLBACK_MESSAGE;
-      setChatHistory((current) =>
-        current.map((message) =>
-          message.id === assistantId
-            ? {
-                ...message,
-                content: fullAnswer,
-                confidence: finalData.confidence,
-                citations: finalData.citations ?? [],
-                usedVideoContext: finalData.usedVideoContext,
-              }
-            : message,
-        ),
-      );
-
-      if (finalData.routingMeta) {
-        void recordAiTelemetryInSession(user.uid, strategyId, {
-          taskType: finalData.routingMeta.taskType,
-          modelUsed: finalData.routingMeta.modelUsed,
-          latencyMs: finalData.routingMeta.latencyMs,
-          cacheHit: false,
-          fallbackTriggered: finalData.routingMeta.fallbackTriggered,
-          fallbackReason: finalData.routingMeta.fallbackReason,
-          usedVideoContext: Boolean(finalData.usedVideoContext),
-        });
-      }
-
-      void saveChatCacheToSession(user.uid, strategyId, cacheKey, {
-        signature: fileSignature,
-        schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
-        model: modelKey,
-        answer: fullAnswer,
-        confidence: finalData.confidence,
-        usedVideoContext: finalData.usedVideoContext,
-        citations: (finalData.citations ?? []).map((citation) => ({
-          sourceType: citation.sourceType,
-          sourceName: citation.sourceName,
-          sourceYear: citation.sourceYear,
-          importanceLevel: citation.importanceLevel,
-        })),
-      });
-    } finally {
-      setAsking(false);
-    }
-  }, [user, strategyId, topic, chatHistory, modelPayload, activeChapter, sessionExamDate, strategy, sourceTruthVersion, getAuthHeaders]);
-
-  const handleMarkCompleted = useCallback(async () => {
-    if (!user || !strategyId || !topic) return;
-
-    try {
-      const openedAt = topicOpenedAtRef.current ?? Date.now();
-      const elapsedSeconds = Math.max(0, Math.round((Date.now() - openedAt) / 1000));
-
-      await Promise.all([
-        markTopicCompleted(user.uid, strategyId, topic.slug),
-        markTopicCompletedInSession(user.uid, strategyId, topic.slug, elapsedSeconds, 80),
-      ]);
-
-      setCompleted(true);
-      setTopicCompletionMap((current) => ({
-        ...current,
-        [topic.slug]: true,
-      }));
-    } catch {
-      // no-op fallback
-    }
-  }, [user, strategyId, topic]);
+  const {
+    chatHistory,
+    asking,
+    mobileChatOpen,
+    chatEndRef,
+    handleAsk,
+    setChatHistory,
+    setMobileChatOpen,
+  } = useStudyChat({
+    uid,
+    strategyId,
+    topic,
+    modelPayload,
+    activeChapterTitle: activeChapter?.chapterTitle,
+    sessionExamDate,
+    strategy,
+    sourceTruthVersion,
+    getAuthHeaders,
+    showResultToast,
+  });
+
+  const {
+    quickActions,
+    runQuickAction,
+    resetQuickActions,
+  } = useQuickActions({
+    uid,
+    strategyId,
+    topic,
+    modelPayload,
+    activeChapterTitle: activeChapter?.chapterTitle,
+    sessionExamDate,
+    strategy,
+    getAuthHeaders,
+    showResultToast,
+    showErrorToast,
+  });
+
+  const {
+    examMode,
+    examModeLoading,
+    handleExamMode,
+    resetExamMode,
+  } = useExamMode({
+    uid,
+    strategyId,
+    topic,
+    contextFiles,
+    modelPayload,
+    activeChapterTitle: activeChapter?.chapterTitle,
+    sessionExamDate,
+    strategy,
+    getAuthHeaders,
+    showResultToast,
+  });
+
+  const onResetDependents = useCallback(() => {
+    setChatHistory([]);
+    resetQuickActions();
+    setLearnedItems({});
+    setMicroQuizzes({});
+    resetExamMode();
+    setExpandedOriginalQuestions({});
+    setMobileChatOpen(false);
+    onClearLastError();
+  }, [setChatHistory, resetQuickActions, setLearnedItems, setMicroQuizzes, resetExamMode, setMobileChatOpen, onClearLastError]);
+
+  const {
+    sources,
+    sourceAddStatus,
+    handleToggleSource,
+    handleRemoveSource,
+    handleAddSourceFromUrl,
+  } = useStudySources({
+    uid,
+    strategyId,
+    contextFiles,
+    topic,
+    sessionExamDate,
+    strategy,
+    modelPayload,
+    getAuthHeaders,
+    onSourceContentRefresh,
+    onResetDependents,
+    onClearLastError,
+    showResultToast,
+    showErrorToast,
+    sourceTruthVersion,
+    setSourceTruthVersion,
+  });
 
   async function handleLearnNow(item: string, index: number) {
-    if (!topic || !contextFiles.length || !user || !strategyId) {
+    if (!topic || !contextFiles.length || !uid || !strategyId) {
       return;
     }
 
@@ -1652,7 +304,7 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
       const signature = `${STUDY_CACHE_SCHEMA_VERSION}:${contextFiles.map((file) => file.url).join("|")}:source-truth:${sourceTruthVersion}`;
       const answerCacheKey = `${topic.slug}:${item}:source-truth:${sourceTruthVersion}`;
       const cachedLearnAnswer = await getStudyAnswerCacheFromSession(
-        user.uid,
+        uid,
         strategyId,
         answerCacheKey,
         signature,
@@ -1675,12 +327,16 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
             },
           },
         }));
-        void recordAiTelemetryInSession(user.uid, strategyId, {
+        void recordAiTelemetryInSession(uid, strategyId, {
           taskType: "learn_now_answer",
           modelUsed: cachedLearnAnswer.model ?? "cache",
           latencyMs: 0,
           cacheHit: true,
           fallbackTriggered: false,
+        }).then((result) => {
+          if (!result.success) {
+            showResultToast("recordAiTelemetryInSession", result);
+          }
         });
         return;
       }
@@ -1698,7 +354,7 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
           studyMode: "learn_now",
           examMode: false,
           userIntent: item,
-          userId: user.uid,
+          userId: uid,
           strategyId,
           stream: true,
           ...modelPayload,
@@ -1758,7 +414,7 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
           citations: [],
         };
 
-      void saveStudyAnswerCacheToSession(user.uid, strategyId, answerCacheKey, {
+      void saveStudyAnswerCacheToSession(uid, strategyId, answerCacheKey, {
         signature,
         schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
         model: finalContent.routingMeta?.modelUsed ?? getModelCacheKey(modelPayload),
@@ -1777,81 +433,35 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
             importanceLevel: citation.importanceLevel,
           })),
         },
+      }).then((result) => {
+        if (!result.success) {
+          showResultToast("saveStudyAnswerCacheToSession", result);
+        }
       });
-      if (finalContent.routingMeta && user && strategyId) {
-        void recordAiTelemetryInSession(user.uid, strategyId, {
+      if (finalContent.routingMeta && uid && strategyId) {
+        void recordAiTelemetryInSession(uid, strategyId, {
           taskType: finalContent.routingMeta.taskType,
           modelUsed: finalContent.routingMeta.modelUsed,
           latencyMs: finalContent.routingMeta.latencyMs,
           cacheHit: false,
           fallbackTriggered: finalContent.routingMeta.fallbackTriggered,
           fallbackReason: finalContent.routingMeta.fallbackReason,
+        }).then((result) => {
+          if (!result.success) {
+            showResultToast("recordAiTelemetryInSession", result);
+          }
         });
       }
       setLearnedItems((current) => ({
         ...current,
         [key]: { loading: false, content: finalContent },
       }));
-    } catch {
+    } catch (error) {
+      showErrorToast("handleLearnNow", error);
       setLearnedItems((current) => ({
         ...current,
         [key]: { loading: false, error: "Unable to generate this learning block." },
       }));
-    }
-  }
-
-  async function handleExamMode() {
-    if (!topic || !contextFiles.length) {
-      return;
-    }
-
-    setExamModeLoading(true);
-
-    try {
-      const examTimeRemaining = formatExamTimeRemaining(sessionExamDate, strategy?.strategySummary?.hoursLeft);
-      const response = await fetch("/api/study/exam-mode", {
-        method: "POST",
-        headers: await getAuthHeaders(),
-        body: JSON.stringify({
-          topic: topic.title,
-          files: contextFiles,
-          currentChapter: activeChapter?.chapterTitle ?? topic.chapterTitle,
-          examTimeRemaining,
-          studyMode: "exam_mode",
-          examMode: true,
-          userIntent: "generate likely exam questions",
-          userId: user?.uid,
-          strategyId,
-          ...modelPayload,
-        }),
-      });
-
-      if (!response.ok) {
-        setExamMode(null);
-        return;
-      }
-
-      const data = (await response.json()) as ExamModeApiResponse;
-      setExamMode(data);
-      if (data.routingMeta && user && strategyId) {
-        void recordAiTelemetryInSession(user.uid, strategyId, {
-          taskType: data.routingMeta.taskType,
-          modelUsed: data.routingMeta.modelUsed,
-          latencyMs: data.routingMeta.latencyMs,
-          cacheHit: false,
-          fallbackTriggered: data.routingMeta.fallbackTriggered,
-          fallbackReason: data.routingMeta.fallbackReason,
-        });
-      }
-
-      if (user && strategyId && topic) {
-        await recordQuizAttemptInSession(user.uid, strategyId, topic.slug, {
-          score: data.readinessScore,
-          durationSeconds: 120,
-        });
-      }
-    } finally {
-      setExamModeLoading(false);
     }
   }
 
@@ -1879,7 +489,7 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
           studyMode: "micro_quiz",
           examMode: false,
           userIntent: "generate short quiz",
-          userId: user?.uid,
+          userId: uid,
           strategyId,
           ...modelPayload,
         }),
@@ -1894,14 +504,18 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
       }
 
       const data = (await response.json()) as MicroQuizApiResponse;
-      if (data.routingMeta && user && strategyId) {
-        void recordAiTelemetryInSession(user.uid, strategyId, {
+      if (data.routingMeta && uid && strategyId) {
+        void recordAiTelemetryInSession(uid, strategyId, {
           taskType: data.routingMeta.taskType,
           modelUsed: data.routingMeta.modelUsed,
           latencyMs: data.routingMeta.latencyMs,
           cacheHit: false,
           fallbackTriggered: data.routingMeta.fallbackTriggered,
           fallbackReason: data.routingMeta.fallbackReason,
+        }).then((result) => {
+          if (!result.success) {
+            showResultToast("recordAiTelemetryInSession", result);
+          }
         });
       }
       setMicroQuizzes((current) => ({
@@ -1912,7 +526,8 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
           citations: data.citations,
         },
       }));
-    } catch {
+    } catch (error) {
+      showErrorToast("handleGenerateMicroQuiz", error);
       setMicroQuizzes((current) => ({
         ...current,
         [key]: { loading: false, error: "Unable to generate quiz from uploaded material." },
@@ -1921,14 +536,17 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
   }
 
   async function handleQuizSelfAssessment(key: string, score: number) {
-    if (!user || !strategyId || !topic) {
+    if (!uid || !strategyId || !topic) {
       return;
     }
 
-    await recordQuizAttemptInSession(user.uid, strategyId, topic.slug, {
+    const quizResult = await recordQuizAttemptInSession(uid, strategyId, topic.slug, {
       score,
       durationSeconds: 180,
     });
+    if (!quizResult.success) {
+      showResultToast("recordQuizAttemptInSession", quizResult);
+    }
 
     setMicroQuizzes((current) => ({
       ...current,
@@ -2001,6 +619,24 @@ function StudyTopicContent({ topicSlug }: { topicSlug: string }) {
       <div className="relative z-10 flex-1 flex min-h-0 overflow-hidden">
         <div className="flex flex-1 min-h-0">
           <div className="flex-1 overflow-y-auto min-w-0 px-4 md:px-8 pt-6 pb-6 md:pb-10 space-y-4">
+            {lastFirestoreError ? (
+              <div className="rounded-2xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm text-red-100">
+                <div className="flex items-start justify-between gap-3">
+                  <p className="leading-6">{lastFirestoreError}</p>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 shrink-0 rounded-full text-red-200 hover:bg-red-500/20 hover:text-red-100"
+                    onClick={() => setLastFirestoreError(null)}
+                    aria-label="Dismiss error"
+                  >
+                    <X className="h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
             <StudyTopicHero
               topicTitle={topic.title}
               chapterLabel={
