@@ -15,6 +15,7 @@ import {
 
 import { StrategyResult, UploadedFile } from "@/lib/ai/types";
 import { getFirebaseDb } from "@/lib/firebase";
+import { FirestoreResult, toFirestoreResult } from "@/lib/firestore/error-handling";
 import {
   isFallbackLikeChatPayload,
   isFallbackLikeLearnPayload,
@@ -351,90 +352,112 @@ export async function getStudySessionByStrategyId(userId: string, strategyId: st
   };
 }
 
-export async function markTopicLearningInSession(userId: string, strategyId: string, topicSlug: string) {
-  const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
-  if (!sessionRef) {
-    return;
+export async function markTopicLearningInSession(
+  userId: string,
+  strategyId: string,
+  topicSlug: string,
+): Promise<FirestoreResult> {
+  try {
+    const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
+    if (!sessionRef) {
+      return { success: false, error: "Study session not found.", code: "firestore_not_found" };
+    }
+
+    const sessionDoc = await getDoc(sessionRef);
+    const data = sessionDoc.data() as StudySession | undefined;
+    if (!data) {
+      return { success: false, error: "Study session data missing.", code: "firestore_not_found" };
+    }
+
+    const topicProgress = (data.topicProgress ?? {}) as StudySession["topicProgress"];
+    const existing = topicProgress[topicSlug];
+    const nextRevisitCount = (existing?.revisitCount ?? 0) + (existing?.lastInteraction ? 1 : 0);
+    const nextTopicProgress: StudySession["topicProgress"] = {
+      ...topicProgress,
+      [topicSlug]: {
+        status: existing?.status === "completed" ? "completed" : "learning",
+        timeSpent: existing?.timeSpent ?? 0,
+        confidence: existing?.confidence ?? 0,
+        revisitCount: nextRevisitCount,
+        skippedCount: existing?.skippedCount ?? 0,
+      },
+    };
+
+    const totalTopics = data.progress.totalTopics || data.generatedStrategy.topics.length || 0;
+    const readiness = computeReadiness(nextTopicProgress, totalTopics);
+    const timeline = buildReadinessTimeline(data.examReadinessTimeline, readiness);
+    const dashboardMetrics = computeDashboardMetrics(data.generatedStrategy, nextTopicProgress);
+
+    await updateDoc(sessionRef, {
+      [`topicProgress.${topicSlug}.status`]: existing?.status === "completed" ? "completed" : "learning",
+      [`topicProgress.${topicSlug}.revisitCount`]: nextRevisitCount,
+      [`topicProgress.${topicSlug}.lastInteraction`]: serverTimestamp(),
+      lastOpenedAt: serverTimestamp(),
+      readinessScore: readiness,
+      examReadinessTimeline: timeline,
+      dashboardMetrics: sanitizeForFirestore(dashboardMetrics),
+      updatedAt: serverTimestamp(),
+    });
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[study-sessions] markTopicLearningInSession failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
   }
-
-  const sessionDoc = await getDoc(sessionRef);
-  const data = sessionDoc.data() as StudySession | undefined;
-  if (!data) {
-    return;
-  }
-
-  const topicProgress = (data.topicProgress ?? {}) as StudySession["topicProgress"];
-  const existing = topicProgress[topicSlug];
-  const nextRevisitCount = (existing?.revisitCount ?? 0) + (existing?.lastInteraction ? 1 : 0);
-  const nextTopicProgress: StudySession["topicProgress"] = {
-    ...topicProgress,
-    [topicSlug]: {
-      status: existing?.status === "completed" ? "completed" : "learning",
-      timeSpent: existing?.timeSpent ?? 0,
-      confidence: existing?.confidence ?? 0,
-      revisitCount: nextRevisitCount,
-      skippedCount: existing?.skippedCount ?? 0,
-    },
-  };
-
-  const totalTopics = data.progress.totalTopics || data.generatedStrategy.topics.length || 0;
-  const readiness = computeReadiness(nextTopicProgress, totalTopics);
-  const timeline = buildReadinessTimeline(data.examReadinessTimeline, readiness);
-  const dashboardMetrics = computeDashboardMetrics(data.generatedStrategy, nextTopicProgress);
-
-  await updateDoc(sessionRef, {
-    [`topicProgress.${topicSlug}.status`]: existing?.status === "completed" ? "completed" : "learning",
-    [`topicProgress.${topicSlug}.revisitCount`]: nextRevisitCount,
-    [`topicProgress.${topicSlug}.lastInteraction`]: serverTimestamp(),
-    lastOpenedAt: serverTimestamp(),
-    readinessScore: readiness,
-    examReadinessTimeline: timeline,
-    dashboardMetrics: sanitizeForFirestore(dashboardMetrics),
-    updatedAt: serverTimestamp(),
-  });
 }
 
-export async function markTopicSkippedInSession(userId: string, strategyId: string, topicSlug: string) {
-  const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
-  if (!sessionRef) {
-    return;
+export async function markTopicSkippedInSession(
+  userId: string,
+  strategyId: string,
+  topicSlug: string,
+): Promise<FirestoreResult> {
+  try {
+    const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
+    if (!sessionRef) {
+      return { success: false, error: "Study session not found.", code: "firestore_not_found" };
+    }
+
+    const sessionDoc = await getDoc(sessionRef);
+    const data = sessionDoc.data() as StudySession | undefined;
+    if (!data) {
+      return { success: false, error: "Study session data missing.", code: "firestore_not_found" };
+    }
+
+    const topicProgress = data.topicProgress ?? {};
+    const existing = topicProgress[topicSlug] ?? {
+      status: "not_started" as const,
+      timeSpent: 0,
+      confidence: 0,
+      revisitCount: 0,
+      skippedCount: 0,
+    };
+
+    const nextTopicProgress: StudySession["topicProgress"] = {
+      ...topicProgress,
+      [topicSlug]: {
+        ...existing,
+        skippedCount: (existing.skippedCount ?? 0) + 1,
+      },
+    };
+
+    const totalTopics = data.progress.totalTopics || data.generatedStrategy.topics.length || 0;
+    const readiness = computeReadiness(nextTopicProgress, totalTopics);
+    const timeline = buildReadinessTimeline(data.examReadinessTimeline, readiness);
+
+    await updateDoc(sessionRef, {
+      [`topicProgress.${topicSlug}.skippedCount`]: (existing.skippedCount ?? 0) + 1,
+      [`topicProgress.${topicSlug}.lastInteraction`]: serverTimestamp(),
+      readinessScore: readiness,
+      examReadinessTimeline: timeline,
+      dashboardMetrics: sanitizeForFirestore(computeDashboardMetrics(data.generatedStrategy, nextTopicProgress)),
+      updatedAt: serverTimestamp(),
+    });
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[study-sessions] markTopicSkippedInSession failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
   }
-
-  const sessionDoc = await getDoc(sessionRef);
-  const data = sessionDoc.data() as StudySession | undefined;
-  if (!data) {
-    return;
-  }
-
-  const topicProgress = data.topicProgress ?? {};
-  const existing = topicProgress[topicSlug] ?? {
-    status: "not_started" as const,
-    timeSpent: 0,
-    confidence: 0,
-    revisitCount: 0,
-    skippedCount: 0,
-  };
-
-  const nextTopicProgress: StudySession["topicProgress"] = {
-    ...topicProgress,
-    [topicSlug]: {
-      ...existing,
-      skippedCount: (existing.skippedCount ?? 0) + 1,
-    },
-  };
-
-  const totalTopics = data.progress.totalTopics || data.generatedStrategy.topics.length || 0;
-  const readiness = computeReadiness(nextTopicProgress, totalTopics);
-  const timeline = buildReadinessTimeline(data.examReadinessTimeline, readiness);
-
-  await updateDoc(sessionRef, {
-    [`topicProgress.${topicSlug}.skippedCount`]: (existing.skippedCount ?? 0) + 1,
-    [`topicProgress.${topicSlug}.lastInteraction`]: serverTimestamp(),
-    readinessScore: readiness,
-    examReadinessTimeline: timeline,
-    dashboardMetrics: sanitizeForFirestore(computeDashboardMetrics(data.generatedStrategy, nextTopicProgress)),
-    updatedAt: serverTimestamp(),
-  });
 }
 
 export async function markTopicCompletedInSession(
@@ -443,54 +466,61 @@ export async function markTopicCompletedInSession(
   topicSlug: string,
   learningDurationSeconds = 0,
   confidence = 75,
-) {
-  const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
-  if (!sessionRef) {
-    return;
+): Promise<FirestoreResult> {
+  try {
+    const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
+    if (!sessionRef) {
+      return { success: false, error: "Study session not found.", code: "firestore_not_found" };
+    }
+
+    const sessionDoc = await getDoc(sessionRef);
+    const data = sessionDoc.data() as StudySession | undefined;
+    if (!data) {
+      return { success: false, error: "Study session data missing.", code: "firestore_not_found" };
+    }
+
+    const topicProgress = data.topicProgress ?? {};
+    const current = topicProgress[topicSlug];
+    const nextTimeSpent = (current?.timeSpent ?? 0) + Math.max(0, Math.round(learningDurationSeconds));
+
+    const nextTopicProgress: StudySession["topicProgress"] = {
+      ...topicProgress,
+      [topicSlug]: {
+        status: "completed",
+        timeSpent: nextTimeSpent,
+        confidence,
+        revisitCount: current?.revisitCount ?? 0,
+        skippedCount: current?.skippedCount ?? 0,
+      },
+    };
+
+    const totalTopics = data.progress.totalTopics || data.generatedStrategy.topics.length || 0;
+    const completedTopics = Object.values(nextTopicProgress).filter((entry) => entry.status === "completed").length;
+    const percentage = totalTopics ? Math.round((completedTopics / totalTopics) * 100) : 0;
+    const readiness = computeReadiness(nextTopicProgress, totalTopics);
+    const timeline = buildReadinessTimeline(data.examReadinessTimeline, readiness);
+
+    await updateDoc(sessionRef, {
+      [`topicProgress.${topicSlug}.status`]: "completed",
+      [`topicProgress.${topicSlug}.timeSpent`]: nextTimeSpent,
+      [`topicProgress.${topicSlug}.confidence`]: confidence,
+      [`topicProgress.${topicSlug}.completedAt`]: serverTimestamp(),
+      [`topicProgress.${topicSlug}.lastInteraction`]: serverTimestamp(),
+      lastOpenedAt: serverTimestamp(),
+      "progress.completedTopics": completedTopics,
+      "progress.totalTopics": totalTopics,
+      "progress.percentage": percentage,
+      readinessScore: readiness,
+      examReadinessTimeline: timeline,
+      dashboardMetrics: sanitizeForFirestore(computeDashboardMetrics(data.generatedStrategy, nextTopicProgress)),
+      updatedAt: serverTimestamp(),
+    });
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[study-sessions] markTopicCompletedInSession failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
   }
-
-  const sessionDoc = await getDoc(sessionRef);
-  const data = sessionDoc.data() as StudySession | undefined;
-  if (!data) {
-    return;
-  }
-
-  const topicProgress = data.topicProgress ?? {};
-  const current = topicProgress[topicSlug];
-  const nextTimeSpent = (current?.timeSpent ?? 0) + Math.max(0, Math.round(learningDurationSeconds));
-
-  const nextTopicProgress: StudySession["topicProgress"] = {
-    ...topicProgress,
-    [topicSlug]: {
-      status: "completed",
-      timeSpent: nextTimeSpent,
-      confidence,
-      revisitCount: current?.revisitCount ?? 0,
-      skippedCount: current?.skippedCount ?? 0,
-    },
-  };
-
-  const totalTopics = data.progress.totalTopics || data.generatedStrategy.topics.length || 0;
-  const completedTopics = Object.values(nextTopicProgress).filter((entry) => entry.status === "completed").length;
-  const percentage = totalTopics ? Math.round((completedTopics / totalTopics) * 100) : 0;
-  const readiness = computeReadiness(nextTopicProgress, totalTopics);
-  const timeline = buildReadinessTimeline(data.examReadinessTimeline, readiness);
-
-  await updateDoc(sessionRef, {
-    [`topicProgress.${topicSlug}.status`]: "completed",
-    [`topicProgress.${topicSlug}.timeSpent`]: nextTimeSpent,
-    [`topicProgress.${topicSlug}.confidence`]: confidence,
-    [`topicProgress.${topicSlug}.completedAt`]: serverTimestamp(),
-    [`topicProgress.${topicSlug}.lastInteraction`]: serverTimestamp(),
-    lastOpenedAt: serverTimestamp(),
-    "progress.completedTopics": completedTopics,
-    "progress.totalTopics": totalTopics,
-    "progress.percentage": percentage,
-    readinessScore: readiness,
-    examReadinessTimeline: timeline,
-    dashboardMetrics: sanitizeForFirestore(computeDashboardMetrics(data.generatedStrategy, nextTopicProgress)),
-    updatedAt: serverTimestamp(),
-  });
 }
 
 export async function recordQuizAttemptInSession(
@@ -501,55 +531,62 @@ export async function recordQuizAttemptInSession(
     score: number;
     durationSeconds?: number;
   },
-) {
-  const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
-  if (!sessionRef) {
-    return;
+): Promise<FirestoreResult> {
+  try {
+    const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
+    if (!sessionRef) {
+      return { success: false, error: "Study session not found.", code: "firestore_not_found" };
+    }
+
+    const sessionDoc = await getDoc(sessionRef);
+    const data = sessionDoc.data() as StudySession | undefined;
+    if (!data) {
+      return { success: false, error: "Study session data missing.", code: "firestore_not_found" };
+    }
+
+    const topicProgress = data.topicProgress ?? {};
+    const existing = topicProgress[topicSlug] ?? {
+      status: "not_started" as const,
+      timeSpent: 0,
+      confidence: 0,
+      revisitCount: 0,
+      skippedCount: 0,
+    };
+
+    const nextConfidence = clamp(Math.round(((existing.confidence ?? 0) * 0.6) + (payload.score * 0.4)), 0, 100);
+    const nextTimeSpent = existing.timeSpent + Math.max(0, Math.round(payload.durationSeconds ?? 0));
+    const nextStatus = existing.status === "completed" ? "completed" : "learning";
+
+    const nextTopicProgress: StudySession["topicProgress"] = {
+      ...topicProgress,
+      [topicSlug]: {
+        ...existing,
+        status: nextStatus,
+        confidence: nextConfidence,
+        timeSpent: nextTimeSpent,
+      },
+    };
+
+    const totalTopics = data.progress.totalTopics || data.generatedStrategy.topics.length || 0;
+    const readiness = computeReadiness(nextTopicProgress, totalTopics);
+    const timeline = buildReadinessTimeline(data.examReadinessTimeline, readiness);
+
+    await updateDoc(sessionRef, {
+      [`topicProgress.${topicSlug}.status`]: nextStatus,
+      [`topicProgress.${topicSlug}.confidence`]: nextConfidence,
+      [`topicProgress.${topicSlug}.timeSpent`]: nextTimeSpent,
+      [`topicProgress.${topicSlug}.lastInteraction`]: serverTimestamp(),
+      readinessScore: readiness,
+      examReadinessTimeline: timeline,
+      dashboardMetrics: sanitizeForFirestore(computeDashboardMetrics(data.generatedStrategy, nextTopicProgress)),
+      updatedAt: serverTimestamp(),
+    });
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[study-sessions] recordQuizAttemptInSession failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
   }
-
-  const sessionDoc = await getDoc(sessionRef);
-  const data = sessionDoc.data() as StudySession | undefined;
-  if (!data) {
-    return;
-  }
-
-  const topicProgress = data.topicProgress ?? {};
-  const existing = topicProgress[topicSlug] ?? {
-    status: "not_started" as const,
-    timeSpent: 0,
-    confidence: 0,
-    revisitCount: 0,
-    skippedCount: 0,
-  };
-
-  const nextConfidence = clamp(Math.round(((existing.confidence ?? 0) * 0.6) + (payload.score * 0.4)), 0, 100);
-  const nextTimeSpent = existing.timeSpent + Math.max(0, Math.round(payload.durationSeconds ?? 0));
-  const nextStatus = existing.status === "completed" ? "completed" : "learning";
-
-  const nextTopicProgress: StudySession["topicProgress"] = {
-    ...topicProgress,
-    [topicSlug]: {
-      ...existing,
-      status: nextStatus,
-      confidence: nextConfidence,
-      timeSpent: nextTimeSpent,
-    },
-  };
-
-  const totalTopics = data.progress.totalTopics || data.generatedStrategy.topics.length || 0;
-  const readiness = computeReadiness(nextTopicProgress, totalTopics);
-  const timeline = buildReadinessTimeline(data.examReadinessTimeline, readiness);
-
-  await updateDoc(sessionRef, {
-    [`topicProgress.${topicSlug}.status`]: nextStatus,
-    [`topicProgress.${topicSlug}.confidence`]: nextConfidence,
-    [`topicProgress.${topicSlug}.timeSpent`]: nextTimeSpent,
-    [`topicProgress.${topicSlug}.lastInteraction`]: serverTimestamp(),
-    readinessScore: readiness,
-    examReadinessTimeline: timeline,
-    dashboardMetrics: sanitizeForFirestore(computeDashboardMetrics(data.generatedStrategy, nextTopicProgress)),
-    updatedAt: serverTimestamp(),
-  });
 }
 
 export async function getTopicCacheFromSession(
@@ -589,26 +626,33 @@ export async function saveTopicCacheToSession(
     model: string;
     content: unknown;
   },
-) {
+): Promise<FirestoreResult> {
   if (isFallbackLikeTopicPayload(payload.content)) {
-    return;
+    return { success: true, data: undefined };
   }
 
-  const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
-  if (!sessionRef) {
-    return;
-  }
+  try {
+    const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
+    if (!sessionRef) {
+      return { success: false, error: "Study session not found.", code: "firestore_not_found" };
+    }
 
-  await updateDoc(sessionRef, {
-    [`studyContent.${topicSlug}`]: sanitizeForFirestore({
-      signature: payload.signature,
-      schemaVersion: payload.schemaVersion,
-      generatedAt: new Date().toISOString(),
-      model: payload.model,
-      content: payload.content,
-    }),
-    updatedAt: serverTimestamp(),
-  });
+    await updateDoc(sessionRef, {
+      [`studyContent.${topicSlug}`]: sanitizeForFirestore({
+        signature: payload.signature,
+        schemaVersion: payload.schemaVersion,
+        generatedAt: new Date().toISOString(),
+        model: payload.model,
+        content: payload.content,
+      }),
+      updatedAt: serverTimestamp(),
+    });
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[study-sessions] saveTopicCacheToSession failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
+  }
 }
 
 function normalizeCacheKey(input: string): string {
@@ -676,31 +720,38 @@ export async function saveChatCacheToSession(
       importanceLevel: string;
     }>;
   },
-) {
+): Promise<FirestoreResult> {
   if (isFallbackLikeChatPayload({ answer: payload.answer })) {
-    return;
+    return { success: true, data: undefined };
   }
 
-  const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
-  if (!sessionRef) {
-    return;
+  try {
+    const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
+    if (!sessionRef) {
+      return { success: false, error: "Study session not found.", code: "firestore_not_found" };
+    }
+
+    const key = normalizeCacheKey(cacheKey);
+
+    await updateDoc(sessionRef, {
+      [`chatCache.${key}`]: sanitizeForFirestore({
+        signature: payload.signature,
+        schemaVersion: payload.schemaVersion,
+        generatedAt: new Date().toISOString(),
+        model: payload.model,
+        answer: payload.answer,
+        confidence: payload.confidence,
+        usedVideoContext: payload.usedVideoContext ?? false,
+        citations: payload.citations,
+      }),
+      updatedAt: serverTimestamp(),
+    });
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[study-sessions] saveChatCacheToSession failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
   }
-
-  const key = normalizeCacheKey(cacheKey);
-
-  await updateDoc(sessionRef, {
-    [`chatCache.${key}`]: sanitizeForFirestore({
-      signature: payload.signature,
-      schemaVersion: payload.schemaVersion,
-      generatedAt: new Date().toISOString(),
-      model: payload.model,
-      answer: payload.answer,
-      confidence: payload.confidence,
-      usedVideoContext: payload.usedVideoContext ?? false,
-      citations: payload.citations,
-    }),
-    updatedAt: serverTimestamp(),
-  });
 }
 
 export async function getStudyAnswerCacheFromSession(
@@ -758,79 +809,93 @@ export async function saveStudyAnswerCacheToSession(
       }>;
     };
   },
-) {
+): Promise<FirestoreResult> {
   if (isFallbackLikeChatPayload({ answer: payload.answer })) {
-    return;
+    return { success: true, data: undefined };
   }
 
   if (isFallbackLikeLearnPayload(payload.answer)) {
-    return;
+    return { success: true, data: undefined };
   }
 
-  const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
-  if (!sessionRef) {
-    return;
-  }
+  try {
+    const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
+    if (!sessionRef) {
+      return { success: false, error: "Study session not found.", code: "firestore_not_found" };
+    }
 
-  const key = normalizeCacheKey(cacheKey);
-  await updateDoc(sessionRef, {
-    [`studyAnswerCache.${key}`]: sanitizeForFirestore({
-      signature: payload.signature,
-      schemaVersion: payload.schemaVersion,
-      generatedAt: new Date().toISOString(),
-      model: payload.model,
-      item: payload.item,
-      answer: payload.answer,
-    }),
-    updatedAt: serverTimestamp(),
-  });
+    const key = normalizeCacheKey(cacheKey);
+    await updateDoc(sessionRef, {
+      [`studyAnswerCache.${key}`]: sanitizeForFirestore({
+        signature: payload.signature,
+        schemaVersion: payload.schemaVersion,
+        generatedAt: new Date().toISOString(),
+        model: payload.model,
+        item: payload.item,
+        answer: payload.answer,
+      }),
+      updatedAt: serverTimestamp(),
+    });
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[study-sessions] saveStudyAnswerCacheToSession failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
+  }
 }
 
 export async function recordAiTelemetryInSession(
   userId: string,
   strategyId: string,
   event: AiTelemetryEvent,
-) {
-  const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
-  if (!sessionRef) {
-    return;
-  }
+): Promise<FirestoreResult> {
+  try {
+    const sessionRef = await getSessionRefByStrategyId(userId, strategyId);
+    if (!sessionRef) {
+      return { success: false, error: "Study session not found.", code: "firestore_not_found" };
+    }
 
-  const sessionDoc = await getDoc(sessionRef);
-  const data = sessionDoc.data() as StudySession | undefined;
-  const existingEvents = data?.aiTelemetry?.events ?? [];
+    const sessionDoc = await getDoc(sessionRef);
+    const data = sessionDoc.data() as StudySession | undefined;
+    const existingEvents = data?.aiTelemetry?.events ?? [];
 
-  const nextEvents = [
-    ...existingEvents,
-    {
-      timestamp: new Date().toISOString(),
-      taskType: event.taskType,
-      modelUsed: event.modelUsed,
-      latencyMs: Math.max(0, Math.round(event.latencyMs)),
-      cacheHit: Boolean(event.cacheHit),
-      fallbackTriggered: Boolean(event.fallbackTriggered),
-      fallbackReason: event.fallbackReason,
-      usedVideoContext: event.usedVideoContext,
-    },
-  ].slice(-150);
-
-  const totalCalls = nextEvents.length;
-  const cacheHits = nextEvents.filter((item) => item.cacheHit).length;
-  const fallbackCalls = nextEvents.filter((item) => item.fallbackTriggered).length;
-  const averageLatencyMs = totalCalls
-    ? Math.round(nextEvents.reduce((sum, item) => sum + (item.latencyMs || 0), 0) / totalCalls)
-    : 0;
-
-  await updateDoc(sessionRef, {
-    aiTelemetry: sanitizeForFirestore({
-      events: nextEvents,
-      summary: {
-        totalCalls,
-        cacheHits,
-        fallbackCalls,
-        averageLatencyMs,
+    const nextEvents = [
+      ...existingEvents,
+      {
+        timestamp: new Date().toISOString(),
+        taskType: event.taskType,
+        modelUsed: event.modelUsed,
+        latencyMs: Math.max(0, Math.round(event.latencyMs)),
+        cacheHit: Boolean(event.cacheHit),
+        fallbackTriggered: Boolean(event.fallbackTriggered),
+        fallbackReason: event.fallbackReason,
+        usedVideoContext: event.usedVideoContext,
       },
-    }),
-    updatedAt: serverTimestamp(),
-  });
+    ].slice(-150);
+
+    const totalCalls = nextEvents.length;
+    const cacheHits = nextEvents.filter((item) => item.cacheHit).length;
+    const fallbackCalls = nextEvents.filter((item) => item.fallbackTriggered).length;
+    const averageLatencyMs = totalCalls
+      ? Math.round(nextEvents.reduce((sum, item) => sum + (item.latencyMs || 0), 0) / totalCalls)
+      : 0;
+
+    await updateDoc(sessionRef, {
+      aiTelemetry: sanitizeForFirestore({
+        events: nextEvents,
+        summary: {
+          totalCalls,
+          cacheHits,
+          fallbackCalls,
+          averageLatencyMs,
+        },
+      }),
+      updatedAt: serverTimestamp(),
+    });
+
+    return { success: true, data: undefined };
+  } catch (error) {
+    console.error("[study-sessions] recordAiTelemetryInSession failed:", error);
+    return toFirestoreResult(error, "firestore_write_failed");
+  }
 }

@@ -2,7 +2,7 @@
 
 > AI-Powered Exam Preparation — Intelligent study tracking, adaptive learning pathways, and real-time readiness scoring.
 
-[![Next.js](https://img.shields.io/badge/Next.js-16-black?style=flat-square&logo=next.js)](https://nextjs.org)
+[![Next.js](https://img.shields.io/badge/Next.js-15-black?style=flat-square&logo=next.js)](https://nextjs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0-blue?style=flat-square&logo=typescript)](https://www.typescriptlang.org)
 [![Firebase](https://img.shields.io/badge/Firebase-10+-orange?style=flat-square&logo=firebase)](https://firebase.google.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](./LICENSE)
@@ -47,7 +47,7 @@ KalExam transforms how students prepare for exams by combining intelligent conte
 
 | Layer | Technology |
 |-------|-----------|
-| **Frontend** | Next.js 16, TypeScript, TailwindCSS, shadcn/ui |
+| **Frontend** | Next.js 15, TypeScript, TailwindCSS, shadcn/ui |
 | **Backend** | Next.js API Routes, Node.js |
 | **Database** | Firestore (real-time progress, strategies, sessions) |
 | **Auth** | Firebase Authentication (email/password, OAuth) |
@@ -95,6 +95,7 @@ Six-factor scoring for next-topic suggestions:
 # Clone the repository
 git clone https://github.com/nihar5hah/kalexam.git
 cd kalexam
+cd frontend
 
 # Install dependencies
 npm install

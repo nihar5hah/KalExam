@@ -1,12 +1,13 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getDownloadURL, ref, uploadBytesResumable } from "firebase/storage";
 
 import { useAuth } from "@/components/AuthProvider";
 import { FileUploadGroup } from "@/components/FileUploadGroup";
 import { ModelSwitcher } from "@/components/ModelSwitcher";
+import { useStrategyJob } from "@/components/hooks/use-strategy-job";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { CustomProviderConfig, FileCategory, ModelType, StrategyResult, UploadedFile } from "@/lib/ai/types";
@@ -22,17 +23,7 @@ import {
 } from "@/lib/firestore/study-sessions";
 import { isFallbackLikeLearnPayload, isFallbackLikeTopicPayload } from "@/lib/study/fallback-detection";
 
-type GenerateStrategyApiResponse = {
-  strategy: StrategyResult;
-};
-
-type CreateStrategyJobApiResponse = {
-  jobId: string;
-  stage: "queued";
-  progress: number;
-};
-
-type StrategyJobStage =
+export type StrategyJobStage =
   | "queued"
   | "extracting_text"
   | "analyzing_chapters"
@@ -41,15 +32,15 @@ type StrategyJobStage =
   | "complete"
   | "failed";
 
-type StrategyJobStatusApiResponse = {
-  job: {
-    id: string;
-    stage: StrategyJobStage;
-    progress: number;
-    error?: string;
-    strategy?: StrategyResult;
-    updatedAt: number;
-  };
+type GenerateStrategyApiResponse = {
+  strategy: StrategyResult;
+};
+
+type CreateStrategyJobApiResponse = {
+  jobId: string;
+  status: "running" | "complete" | "failed";
+  stage: StrategyJobStage;
+  progress: number;
 };
 
 type IndexedSourceApiRecord = {
@@ -144,47 +135,41 @@ async function uploadSingleFile(
   file: File,
   folderName: string,
   category: FileCategory,
-  onProgress: (progress: number) => void
+  onProgress: (progress: number) => void,
 ): Promise<UploadedFile> {
   const storage = getFirebaseStorage();
-  const extension = getFileExtension(file.name);
-  const safeName = `${Date.now()}-${file.name.replace(/\s+/g, "-")}`;
-  const fileRef = ref(storage, `${folderName}/${safeName}`);
+  const storageRef = ref(storage, `${folderName}/${Date.now()}_${file.name}`);
+  const uploadTask = uploadBytesResumable(storageRef, file);
 
-  await new Promise<void>((resolve, reject) => {
-    const uploadTask = uploadBytesResumable(fileRef, file, {
-      contentType: file.type || "application/octet-stream",
-    });
-
+  return new Promise<UploadedFile>((resolve, reject) => {
     uploadTask.on(
       "state_changed",
       (snapshot) => {
-        const progress = snapshot.totalBytes
-          ? Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100)
-          : 0;
+        const progress = Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100);
         onProgress(progress);
       },
-      reject,
-      () => resolve()
+      (error) => {
+        reject(error);
+      },
+      async () => {
+        const downloadUrl = await getDownloadURL(uploadTask.snapshot.ref);
+        resolve({
+          name: file.name,
+          type: file.type,
+          url: downloadUrl,
+          extension: getFileExtension(file.name),
+          category,
+        });
+      },
     );
   });
-
-  const url = await getDownloadURL(fileRef);
-
-  return {
-    name: file.name,
-    type: file.type || "application/octet-stream",
-    url,
-    extension,
-    category,
-  };
 }
 
 async function uploadCollection(
   files: File[],
   folderName: string,
   category: FileCategory,
-  onCollectionProgress: (progress: number) => void
+  onCollectionProgress: (progress: number) => void,
 ): Promise<UploadedFile[]> {
   if (!files.length) {
     return [];
@@ -203,6 +188,18 @@ async function uploadCollection(
   onCollectionProgress(100);
   return uploaded;
 }
+
+type JobContext = {
+  uploadedSyllabus: UploadedFile[];
+  uploadedMaterial: UploadedFile[];
+  uploadedPrevious: UploadedFile[];
+  normalizedSyllabusText: string;
+  hoursLeft: number;
+  modelType: ModelType;
+  customConfig: CustomProviderConfig;
+  examDate: string;
+  youtubeUrlsInput: string;
+} | null;
 
 export function UploadForm() {
   const router = useRouter();
@@ -227,16 +224,25 @@ export function UploadForm() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [progressStage, setProgressStage] = useState<ProgressStage>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
 
-  const uploadStep = useMemo(() => {
-    const hasSyllabus = syllabusFiles.length > 0 || syllabusTextInput.trim().length > 0;
-    const hasStudyMaterial = studyMaterialFiles.length > 0;
-    if (!hasSyllabus || !hasStudyMaterial) return 1;
-    if (hoursLeft <= 0) return 2;
-    return 3;
-  }, [syllabusFiles.length, syllabusTextInput, studyMaterialFiles.length, hoursLeft]);
+  const jobContextRef = useRef<JobContext>(null);
+  const completedJobIdsRef = useRef(new Set<string>());
 
-  async function animateProgressTo(target: number, durationMs = 600) {
+  const getStrategyJobToken = useCallback(async () => {
+    if (!user) {
+      throw new Error("Not authenticated");
+    }
+
+    return user.getIdToken();
+  }, [user]);
+
+  const { job, isPolling, error: jobError } = useStrategyJob({
+    jobId: activeJobId,
+    getIdToken: getStrategyJobToken,
+  });
+
+  const animateProgressTo = useCallback(async (target: number, durationMs = 600) => {
     const start = uploadProgress;
     const delta = Math.max(0, target - start);
     if (!delta) {
@@ -256,12 +262,347 @@ export function UploadForm() {
         }
       }, 40);
     });
-  }
+  }, [uploadProgress]);
+
+  // Update progress UI from hook state
+  useEffect(() => {
+    if (job && isPolling) {
+      setProgressStage(JOB_STAGE_TO_UI[job.stage]);
+      const cappedProgress = Math.min(99, Math.max(35, job.progress));
+      setUploadProgress((current) => Math.max(current, cappedProgress));
+    }
+  }, [job, isPolling]);
+
+  // Handle job completion
+  useEffect(() => {
+    if (!job || job.stage !== "complete" || !job.strategy) {
+      return;
+    }
+
+    const completedJobId = job.id;
+    if (completedJobIdsRef.current.has(completedJobId)) {
+      return;
+    }
+
+    completedJobIdsRef.current.add(completedJobId);
+
+    const context = jobContextRef.current;
+    if (!context || !job.strategy) {
+      completedJobIdsRef.current.delete(completedJobId);
+      return;
+    }
+
+    const strategyResult = job.strategy as StrategyResult;
+
+    async function finishJob() {
+      if (!user || !context) {
+        return;
+      }
+
+      const data: GenerateStrategyApiResponse = { strategy: strategyResult };
+      const {
+        uploadedSyllabus,
+        uploadedMaterial,
+        uploadedPrevious,
+        normalizedSyllabusText,
+        hoursLeft: jobHoursLeft,
+        modelType: jobModelType,
+        customConfig: jobCustomConfig,
+        examDate: jobExamDate,
+        youtubeUrlsInput: jobYoutubeUrlsInput,
+      } = context;
+
+      try {
+        const strategyId = await createStrategy({
+          uid: user.uid,
+          strategy: data.strategy,
+          hoursLeft: jobHoursLeft,
+          modelType: jobModelType,
+          syllabusFiles: uploadedSyllabus,
+          studyMaterialFiles: uploadedMaterial,
+          previousPaperFiles: uploadedPrevious,
+        });
+
+        const subjectName = deriveSubjectName(data.strategy, uploadedSyllabus);
+        await createStudySession({
+          userId: user.uid,
+          strategyId,
+          subjectName,
+          syllabusFiles: uploadedSyllabus,
+          materialFiles: uploadedMaterial,
+          generatedStrategy: data.strategy,
+          examDate: jobExamDate || null,
+        });
+
+        const youtubeUrls = jobYoutubeUrlsInput
+          .split(/\n|,/)
+          .map((item) => item.trim())
+          .filter((item) => item.startsWith("http"));
+
+        try {
+          const sourceIndexResponse = await fetch("/api/sources/index", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${await user.getIdToken()}`,
+            },
+            body: JSON.stringify({
+              files: [...uploadedSyllabus, ...uploadedMaterial, ...uploadedPrevious],
+              syllabusTextInput: normalizedSyllabusText,
+              youtubeUrls,
+            }),
+          });
+
+          if (sourceIndexResponse.ok) {
+            const indexedPayload = (await sourceIndexResponse.json()) as SourceIndexResponse;
+
+            for (const source of indexedPayload.sources) {
+              const upsertResult = await upsertStudySource(user.uid, strategyId, {
+                id: source.id,
+                type: source.type,
+                title: source.title,
+                status: source.status,
+                enabled: source.enabled,
+                fileUrl: source.fileUrl,
+                youtubeUrl: source.youtubeUrl,
+                websiteUrl: source.websiteUrl,
+                videoId: source.videoId,
+                aiGeneratedTranscript: source.aiGeneratedTranscript,
+                transcriptSource: source.transcriptSource,
+                videoLanguage: source.videoLanguage,
+                translatedToEnglish: source.translatedToEnglish,
+                chunkCount: source.chunkCount,
+                errorMessage: source.errorMessage,
+              });
+              if (!upsertResult.success) {
+                console.error("[UploadForm] upsertStudySource failed:", upsertResult.error);
+              }
+            }
+
+            const chunkResult = await replaceIndexedChunks(
+              user.uid,
+              strategyId,
+              indexedPayload.chunks.map((chunk) => ({
+                sourceId: chunk.sourceId,
+                text: chunk.text,
+                sourceType: chunk.sourceType,
+                sourceName: chunk.sourceName,
+                sourceYear: chunk.sourceYear,
+                section: chunk.section,
+              })),
+            );
+            if (!chunkResult.success) {
+              console.error("[UploadForm] replaceIndexedChunks failed:", chunkResult.error);
+            }
+          }
+        } catch {
+          // best-effort indexing; app can fallback to on-demand parsing
+        }
+
+        const fileSignature = `${STUDY_CACHE_SCHEMA_VERSION}:${uploadedSyllabus
+          .concat(uploadedMaterial, uploadedPrevious)
+          .map((file) => file.url)
+          .join("|")}`;
+
+        const topTopics = [...data.strategy.topics]
+          .sort((a, b) => {
+            const scoreA = a.examLikelihoodScore ?? 0;
+            const scoreB = b.examLikelihoodScore ?? 0;
+            if (scoreA !== scoreB) {
+              return scoreB - scoreA;
+            }
+
+            const priorityRank = { high: 3, medium: 2, low: 1 } as const;
+            return priorityRank[b.priority] - priorityRank[a.priority];
+          })
+          .slice(0, 3);
+
+        void Promise.allSettled(
+          topTopics.map(async (topic) => {
+            const authToken = await user.getIdToken();
+            const precomputeResponse = await fetch("/api/study/topic", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${authToken}`,
+              },
+              body: JSON.stringify({
+                topic: topic.title,
+                priority: topic.priority,
+                outlineOnly: false,
+                files: [...uploadedSyllabus, ...uploadedMaterial, ...uploadedPrevious],
+                modelType: "gemini",
+                currentChapter: topic.chapterTitle,
+                examTimeRemaining: `${jobHoursLeft}h`,
+                studyMode: "precompute",
+                examMode: false,
+                userIntent: "precompute top-priority topic summary",
+                userId: user.uid,
+                strategyId,
+              }),
+            });
+
+            if (!precomputeResponse.ok) {
+              return;
+            }
+
+            const precomputed = await precomputeResponse.json();
+            const modelCache = FAST_MODEL;
+            const learnNowSeed = Array.isArray(precomputed?.whatToLearn)
+              ? precomputed.whatToLearn[0]
+              : undefined;
+
+            if (!isFallbackLikeTopicPayload(precomputed)) {
+              await Promise.all([
+                saveStudyTopicCache(user.uid, strategyId, topic.slug, {
+                  signature: fileSignature,
+                  schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
+                  generatedAt: new Date().toISOString(),
+                  content: precomputed,
+                }),
+                saveTopicCacheToSession(user.uid, strategyId, topic.slug, {
+                  signature: fileSignature,
+                  schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
+                  model: modelCache,
+                  content: precomputed,
+                }).then((result) => {
+                  if (!result.success) {
+                    console.error("[UploadForm] saveTopicCacheToSession failed:", result.error);
+                  }
+                }),
+              ]);
+            }
+
+            if (typeof learnNowSeed === "string" && learnNowSeed.trim()) {
+              const learnResponse = await fetch("/api/study/learn-item", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${authToken}`,
+                },
+                body: JSON.stringify({
+                  topic: topic.title,
+                  item: learnNowSeed,
+                  files: [...uploadedSyllabus, ...uploadedMaterial, ...uploadedPrevious],
+                  modelType: "gemini",
+                  currentChapter: topic.chapterTitle,
+                  examTimeRemaining: `${jobHoursLeft}h`,
+                  studyMode: "precompute",
+                  examMode: false,
+                  userIntent: "precompute learn-now answer",
+                  userId: user.uid,
+                  strategyId,
+                }),
+              });
+
+              if (learnResponse.ok) {
+                const learnNowAnswer = await learnResponse.json();
+                const answerCacheKey = `${topic.slug}:${learnNowSeed}`;
+
+                if (isFallbackLikeLearnPayload(learnNowAnswer)) {
+                  return;
+                }
+
+                const answerResult = await saveStudyAnswerCacheToSession(
+                  user.uid,
+                  strategyId,
+                  answerCacheKey,
+                  {
+                    signature: fileSignature,
+                    schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
+                    model: modelCache,
+                    item: learnNowSeed,
+                    answer: {
+                      conceptExplanation: String(learnNowAnswer.conceptExplanation ?? ""),
+                      example: String(learnNowAnswer.example ?? ""),
+                      examTip: String(learnNowAnswer.examTip ?? ""),
+                      typicalExamQuestion: String(learnNowAnswer.typicalExamQuestion ?? ""),
+                      fullAnswer: String(learnNowAnswer.fullAnswer ?? ""),
+                      confidence:
+                        learnNowAnswer.confidence === "high" ||
+                        learnNowAnswer.confidence === "medium" ||
+                        learnNowAnswer.confidence === "low"
+                          ? learnNowAnswer.confidence
+                          : "low",
+                      citations: Array.isArray(learnNowAnswer.citations)
+                        ? learnNowAnswer.citations.map(
+                            (citation: {
+                              sourceType?: string;
+                              sourceName?: string;
+                              sourceYear?: string;
+                              importanceLevel?: string;
+                            }) => ({
+                              sourceType: String(citation.sourceType ?? "Study Material"),
+                              sourceName: String(citation.sourceName ?? "Uploaded Material"),
+                              sourceYear: citation.sourceYear,
+                              importanceLevel: String(citation.importanceLevel ?? "SUPPORTING"),
+                            }),
+                          )
+                        : [],
+                    },
+                  },
+                );
+                if (!answerResult.success) {
+                  console.error("[UploadForm] saveStudyAnswerCacheToSession failed:", answerResult.error);
+                }
+              }
+            }
+          }),
+        );
+
+        await animateProgressTo(100, 500);
+        setProgressStage("done");
+
+        const studyModelContext =
+          jobModelType === "custom"
+            ? {
+                modelType: "custom" as const,
+                modelConfig: jobCustomConfig,
+              }
+            : {
+                modelType: "gemini" as const,
+              };
+
+        if (typeof window !== "undefined") {
+          sessionStorage.setItem(`study-model:${strategyId}`, JSON.stringify(studyModelContext));
+        }
+
+        router.push(`/dashboard?id=${strategyId}`);
+      } catch (caughtError) {
+        completedJobIdsRef.current.delete(completedJobId);
+        const message =
+          caughtError instanceof Error ? caughtError.message : "Failed to generate session.";
+        setError(message);
+        setLoading(false);
+      }
+    }
+
+    void finishJob();
+  }, [animateProgressTo, job, user, router]);
+
+  // Handle job failure from hook
+  useEffect(() => {
+    if (jobError) {
+      setError(jobError);
+      setLoading(false);
+      setActiveJobId(null);
+    }
+  }, [jobError]);
+
+  const uploadStep = useMemo(() => {
+    const hasSyllabus = syllabusFiles.length > 0 || syllabusTextInput.trim().length > 0;
+    const hasStudyMaterial = studyMaterialFiles.length > 0;
+    if (!hasSyllabus || !hasStudyMaterial) return 1;
+    if (hoursLeft <= 0) return 2;
+    return 3;
+  }, [syllabusFiles.length, syllabusTextInput, studyMaterialFiles.length, hoursLeft]);
 
   async function handleGenerateStrategy() {
     setError(null);
     setUploadProgress(0);
     setProgressStage("idle");
+    setActiveJobId(null);
+    jobContextRef.current = null;
 
     const normalizedSyllabusText = syllabusTextInput.trim();
 
@@ -270,11 +611,7 @@ export function UploadForm() {
       return;
     }
 
-    const invalid = ensureSupportedFiles([
-      ...syllabusFiles,
-      ...studyMaterialFiles,
-      ...previousPaperFiles,
-    ]);
+    const invalid = ensureSupportedFiles([...syllabusFiles, ...studyMaterialFiles, ...previousPaperFiles]);
     if (invalid.length) {
       setError(`Unsupported format found: ${invalid.join(", ")}. Supported: PDF, DOCX, PPT, PPTX.`);
       return;
@@ -303,8 +640,7 @@ export function UploadForm() {
       };
 
       const updateOverallProgress = () => {
-        const total =
-          progressBySection.syllabus + progressBySection.material + progressBySection.previous;
+        const total = progressBySection.syllabus + progressBySection.material + progressBySection.previous;
         const uploadPhaseProgress = Math.round((total / 3) * 0.3);
         setUploadProgress((current) => Math.max(current, uploadPhaseProgress));
       };
@@ -321,7 +657,7 @@ export function UploadForm() {
           (progress) => {
             progressBySection.material = progress;
             updateOverallProgress();
-          }
+          },
         ),
         uploadCollection(
           previousPaperFiles,
@@ -330,7 +666,7 @@ export function UploadForm() {
           (progress) => {
             progressBySection.previous = progress;
             updateOverallProgress();
-          }
+          },
         ),
       ]);
 
@@ -343,11 +679,17 @@ export function UploadForm() {
       setProgressStage("strategy");
       await animateProgressTo(72, 450);
 
+      const clientJobId = `cj_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const token = await user.getIdToken();
+
       const jobResponse = await fetch("/api/generate-strategy/jobs", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({
-          userId: user.uid,
+          clientJobId,
           hoursLeft,
           syllabusFiles: uploadedSyllabus,
           syllabusTextInput: normalizedSyllabusText,
@@ -359,315 +701,58 @@ export function UploadForm() {
       });
 
       if (!jobResponse.ok) {
-        const responseText = await jobResponse.text();
-        throw new Error(responseText || "Failed to start session generation");
+        const errorData = await jobResponse.json().catch(() => ({ error: "Failed to start session generation" }));
+        throw new Error(errorData.error || "Failed to start session generation");
       }
 
       const createdJob = (await jobResponse.json()) as CreateStrategyJobApiResponse;
-      let data: GenerateStrategyApiResponse | null = null;
-      let lastMovementAt = Date.now();
-      let previousStage: StrategyJobStage | null = null;
-      let previousProgress = -1;
-      let previousUpdatedAt = -1;
 
-      for (let attempt = 0; attempt < 180; attempt += 1) {
-        const statusResponse = await fetch(
-          `/api/generate-strategy/jobs?id=${encodeURIComponent(createdJob.jobId)}&userId=${encodeURIComponent(user.uid)}`,
-          {
-            method: "GET",
-            headers: { "Content-Type": "application/json" },
-            cache: "no-store",
-          }
-        );
-
-        if (!statusResponse.ok) {
-          throw new Error("Unable to fetch session job status");
-        }
-
-        const statusData = (await statusResponse.json()) as StrategyJobStatusApiResponse;
-        const job = statusData.job;
-
-        if (
-          job.stage !== previousStage ||
-          job.progress !== previousProgress ||
-          job.updatedAt !== previousUpdatedAt
-        ) {
-          lastMovementAt = Date.now();
-          previousStage = job.stage;
-          previousProgress = job.progress;
-          previousUpdatedAt = job.updatedAt;
-        }
-
-        if (Date.now() - lastMovementAt > 390_000) {
-          throw new Error("Session generation stalled. Please retry.");
-        }
-
-        setProgressStage(JOB_STAGE_TO_UI[job.stage]);
-        const cappedProgress = Math.min(99, Math.max(35, job.progress));
-        setUploadProgress((current) => Math.max(current, cappedProgress));
-
-        if (job.stage === "failed") {
-          throw new Error(job.error || "Session generation job failed.");
-        }
-
-        if (job.stage === "complete") {
-          if (!job.strategy) {
-            throw new Error("Session job completed without content payload.");
-          }
-
-          data = { strategy: job.strategy };
-          break;
-        }
-
-        await new Promise<void>((resolve) => {
-          setTimeout(() => resolve(), 1200);
-        });
-      }
-
-      if (!data) {
-        throw new Error("Session generation timed out. Please try again.");
-      }
-
-      const strategyId = await createStrategy({
-        uid: user.uid,
-        strategy: data.strategy,
+      // Store context for post-completion handling
+      jobContextRef.current = {
+        uploadedSyllabus,
+        uploadedMaterial,
+        uploadedPrevious,
+        normalizedSyllabusText,
         hoursLeft,
         modelType,
-        syllabusFiles: uploadedSyllabus,
-        studyMaterialFiles: uploadedMaterial,
-        previousPaperFiles: uploadedPrevious,
-      });
+        customConfig,
+        examDate,
+        youtubeUrlsInput,
+      };
 
-      const subjectName = deriveSubjectName(data.strategy, uploadedSyllabus);
-      await createStudySession({
-        userId: user.uid,
-        strategyId,
-        subjectName,
-        syllabusFiles: uploadedSyllabus,
-        materialFiles: uploadedMaterial,
-        generatedStrategy: data.strategy,
-        examDate: examDate || null,
-      });
-
-      const youtubeUrls = youtubeUrlsInput
-        .split(/\n|,/) 
-        .map((item) => item.trim())
-        .filter((item) => item.startsWith("http"));
-
-      try {
-        const sourceIndexResponse = await fetch("/api/sources/index", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            files: [...uploadedSyllabus, ...uploadedMaterial, ...uploadedPrevious],
+      setActiveJobId(createdJob.jobId);
+      void fetch("/api/generate-strategy/jobs/run", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          jobId: createdJob.jobId,
+          request: {
+            clientJobId,
+            hoursLeft,
+            syllabusFiles: uploadedSyllabus,
             syllabusTextInput: normalizedSyllabusText,
-            youtubeUrls,
-          }),
-        });
-
-        if (sourceIndexResponse.ok) {
-          const indexedPayload = (await sourceIndexResponse.json()) as SourceIndexResponse;
-
-          for (const source of indexedPayload.sources) {
-            await upsertStudySource(user.uid, strategyId, {
-              id: source.id,
-              type: source.type,
-              title: source.title,
-              status: source.status,
-              enabled: source.enabled,
-              fileUrl: source.fileUrl,
-              youtubeUrl: source.youtubeUrl,
-              websiteUrl: source.websiteUrl,
-              videoId: source.videoId,
-              aiGeneratedTranscript: source.aiGeneratedTranscript,
-              transcriptSource: source.transcriptSource,
-              videoLanguage: source.videoLanguage,
-              translatedToEnglish: source.translatedToEnglish,
-              chunkCount: source.chunkCount,
-              errorMessage: source.errorMessage,
-            });
-          }
-
-          await replaceIndexedChunks(
-            user.uid,
-            strategyId,
-            indexedPayload.chunks.map((chunk) => ({
-              sourceId: chunk.sourceId,
-              text: chunk.text,
-              sourceType: chunk.sourceType,
-              sourceName: chunk.sourceName,
-              sourceYear: chunk.sourceYear,
-              section: chunk.section,
-            })),
-          );
-        }
-      } catch {
-        // best-effort indexing; app can fallback to on-demand parsing
-      }
-
-      const fileSignature = `${STUDY_CACHE_SCHEMA_VERSION}:${uploadedSyllabus
-        .concat(uploadedMaterial, uploadedPrevious)
-        .map((file) => file.url)
-        .join("|")}`;
-
-      const topTopics = [...data.strategy.topics]
-        .sort((a, b) => {
-          const scoreA = a.examLikelihoodScore ?? 0;
-          const scoreB = b.examLikelihoodScore ?? 0;
-          if (scoreA !== scoreB) {
-            return scoreB - scoreA;
-          }
-
-          const priorityRank = { high: 3, medium: 2, low: 1 } as const;
-          return priorityRank[b.priority] - priorityRank[a.priority];
-        })
-        .slice(0, 3);
-
-      void Promise.allSettled(
-        topTopics.map(async (topic) => {
-          const authToken = await user.getIdToken();
-          const precomputeResponse = await fetch("/api/study/topic", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${authToken}`,
-            },
-            body: JSON.stringify({
-              topic: topic.title,
-              priority: topic.priority,
-              outlineOnly: false,
-              files: [...uploadedSyllabus, ...uploadedMaterial, ...uploadedPrevious],
-              modelType: "gemini",
-              currentChapter: topic.chapterTitle,
-              examTimeRemaining: `${hoursLeft}h`,
-              studyMode: "precompute",
-              examMode: false,
-              userIntent: "precompute top-priority topic summary",
-              userId: user.uid,
-              strategyId,
-            }),
-          });
-
-          if (!precomputeResponse.ok) {
-            return;
-          }
-
-          const precomputed = await precomputeResponse.json();
-          const modelCache = FAST_MODEL;
-          const learnNowSeed = Array.isArray(precomputed?.whatToLearn)
-            ? precomputed.whatToLearn[0]
-            : undefined;
-
-          if (!isFallbackLikeTopicPayload(precomputed)) {
-            await Promise.all([
-              saveStudyTopicCache(user.uid, strategyId, topic.slug, {
-                signature: fileSignature,
-                schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
-                generatedAt: new Date().toISOString(),
-                content: precomputed,
-              }),
-              saveTopicCacheToSession(user.uid, strategyId, topic.slug, {
-                signature: fileSignature,
-                schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
-                model: modelCache,
-                content: precomputed,
-              }),
-            ]);
-          }
-
-          if (typeof learnNowSeed === "string" && learnNowSeed.trim()) {
-            const learnResponse = await fetch("/api/study/learn-item", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${authToken}`,
-              },
-              body: JSON.stringify({
-                topic: topic.title,
-                item: learnNowSeed,
-                files: [...uploadedSyllabus, ...uploadedMaterial, ...uploadedPrevious],
-                modelType: "gemini",
-                currentChapter: topic.chapterTitle,
-                examTimeRemaining: `${hoursLeft}h`,
-                studyMode: "precompute",
-                examMode: false,
-                userIntent: "precompute learn-now answer",
-                userId: user.uid,
-                strategyId,
-              }),
-            });
-
-            if (learnResponse.ok) {
-              const learnNowAnswer = await learnResponse.json();
-              const answerCacheKey = `${topic.slug}:${learnNowSeed}`;
-
-              if (isFallbackLikeLearnPayload(learnNowAnswer)) {
-                return;
-              }
-
-              await saveStudyAnswerCacheToSession(user.uid, strategyId, answerCacheKey, {
-                signature: fileSignature,
-                schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
-                model: modelCache,
-                item: learnNowSeed,
-                answer: {
-                  conceptExplanation: String(learnNowAnswer.conceptExplanation ?? ""),
-                  example: String(learnNowAnswer.example ?? ""),
-                  examTip: String(learnNowAnswer.examTip ?? ""),
-                  typicalExamQuestion: String(learnNowAnswer.typicalExamQuestion ?? ""),
-                  fullAnswer: String(learnNowAnswer.fullAnswer ?? ""),
-                  confidence:
-                    learnNowAnswer.confidence === "high" ||
-                    learnNowAnswer.confidence === "medium" ||
-                    learnNowAnswer.confidence === "low"
-                      ? learnNowAnswer.confidence
-                      : "low",
-                  citations: Array.isArray(learnNowAnswer.citations)
-                    ? learnNowAnswer.citations.map((citation: {
-                        sourceType?: string;
-                        sourceName?: string;
-                        sourceYear?: string;
-                        importanceLevel?: string;
-                      }) => ({
-                        sourceType: String(citation.sourceType ?? "Study Material"),
-                        sourceName: String(citation.sourceName ?? "Uploaded Material"),
-                        sourceYear: citation.sourceYear,
-                        importanceLevel: String(citation.importanceLevel ?? "SUPPORTING"),
-                      }))
-                    : [],
-                },
-              });
-            }
-          }
-        })
-      );
-
-      await animateProgressTo(100, 500);
-      setProgressStage("done");
-
-      const studyModelContext =
-        modelType === "custom"
-          ? {
-              modelType: "custom" as const,
-              modelConfig: customConfig,
-            }
-          : {
-              modelType: "gemini" as const,
-            };
-
-      if (typeof window !== "undefined") {
-        sessionStorage.setItem(`study-model:${strategyId}`, JSON.stringify(studyModelContext));
-      }
-
-      router.push(`/dashboard?id=${strategyId}`);
+            studyMaterialFiles: uploadedMaterial,
+            previousPaperFiles: uploadedPrevious,
+            modelType,
+            modelConfig: modelType === "custom" ? customConfig : null,
+          },
+        }),
+      }).catch((runError) => {
+        console.error("[UploadForm] strategy job runner request failed:", runError);
+      });
     } catch (caughtError) {
       const message =
         caughtError instanceof Error ? caughtError.message : "Failed to generate session.";
       setError(message);
-    } finally {
       setLoading(false);
     }
   }
+
+  const isJobRunning = loading || isPolling;
+  const showRetry = Boolean(error && !isJobRunning && activeJobId);
 
   return (
     <Card className="w-full max-w-2xl bg-white/5 border border-white/10 backdrop-blur-xl shadow-2xl rounded-3xl">
@@ -689,11 +774,13 @@ export function UploadForm() {
                   uploadStep === step
                     ? "bg-orange-500 text-white shadow-[0_0_12px_rgba(249,115,22,0.3)]"
                     : uploadStep > step
-                    ? "bg-white/8 text-neutral-300 border border-white/15"
-                    : "bg-white/5 text-neutral-500 border border-white/10"
+                      ? "bg-white/8 text-neutral-300 border border-white/15"
+                      : "bg-white/5 text-neutral-500 border border-white/10"
                 }`}
               >
-                <span className={`text-[10px] flex-shrink-0 w-4 h-4 rounded-full flex items-center justify-center ${uploadStep > step ? "bg-white/20" : ""}`}>
+                <span
+                  className={`text-[10px] flex-shrink-0 w-4 h-4 rounded-full flex items-center justify-center ${uploadStep > step ? "bg-white/20" : ""}`}
+                >
                   {uploadStep > step ? "✓" : step}
                 </span>
                 <span className="hidden sm:inline">{label}</span>
@@ -702,7 +789,10 @@ export function UploadForm() {
             if (idx < 2) {
               return [
                 pill,
-                <div key={`line-${step}`} className={`flex-1 h-px ${uploadStep > step ? "bg-white/30" : "bg-white/10"}`} />,
+                <div
+                  key={`line-${step}`}
+                  className={`flex-1 h-px ${uploadStep > step ? "bg-white/30" : "bg-white/10"}`}
+                />,
               ];
             }
             return [pill];
@@ -802,7 +892,7 @@ export function UploadForm() {
 
         {error ? <p className="text-sm text-red-300">{error}</p> : null}
 
-        {loading ? (
+        {isJobRunning ? (
           <div className="space-y-2">
             <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden relative">
               <div
@@ -811,19 +901,36 @@ export function UploadForm() {
               />
               <div className="absolute inset-0 -translate-x-full animate-[shimmer_1.4s_infinite] bg-gradient-to-r from-transparent via-white/20 to-transparent" />
             </div>
-            <p className="text-xs text-neutral-400">{STAGE_LABELS[progressStage]} {uploadProgress}%</p>
+            <p className="text-xs text-neutral-400">
+              {STAGE_LABELS[progressStage]} {uploadProgress}%
+            </p>
           </div>
         ) : null}
 
-        <Button
-          type="button"
-          size="lg"
-          disabled={loading}
-          onClick={handleGenerateStrategy}
-          className="w-full rounded-2xl bg-orange-500 hover:bg-orange-400 text-white py-6 font-medium shadow-[0_0_20px_rgba(249,115,22,0.25)] hover:shadow-[0_0_30px_rgba(249,115,22,0.45)] transition-all"
-        >
-          {loading ? "Uploading & Generating..." : "Generate Session"}
-        </Button>
+        {showRetry ? (
+          <Button
+            type="button"
+            size="lg"
+            onClick={() => {
+              setError(null);
+              setActiveJobId(null);
+              void handleGenerateStrategy();
+            }}
+            className="w-full rounded-2xl bg-orange-500 hover:bg-orange-400 text-white py-6 font-medium shadow-[0_0_20px_rgba(249,115,22,0.25)] hover:shadow-[0_0_30px_rgba(249,115,22,0.45)] transition-all"
+          >
+            Retry Generation
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            size="lg"
+            disabled={isJobRunning}
+            onClick={handleGenerateStrategy}
+            className="w-full rounded-2xl bg-orange-500 hover:bg-orange-400 text-white py-6 font-medium shadow-[0_0_20px_rgba(249,115,22,0.25)] hover:shadow-[0_0_30px_rgba(249,115,22,0.45)] transition-all"
+          >
+            {isJobRunning ? "Uploading & Generating..." : "Generate Session"}
+          </Button>
+        )}
       </CardContent>
     </Card>
   );

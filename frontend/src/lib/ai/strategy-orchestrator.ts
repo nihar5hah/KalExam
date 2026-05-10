@@ -8,15 +8,19 @@ import {
   UploadedFile,
   normalizeStrategyResult,
 } from "@/lib/ai/types";
-import { parseUploadedFiles } from "@/lib/parsing";
-import { extractSyllabusChapters } from "@/lib/parsing/exam-intelligence";
 import {
+  completeStrategyJob,
   createStrategyJobDoc,
+  findJobByClientJobId,
   getStrategyJobDoc,
+  claimStrategyJobRun,
+  markJobFailed,
   type StrategyJobDoc,
   type StrategyJobStage,
   updateStrategyJobDoc,
 } from "@/lib/firestore/strategy-jobs";
+import { parseUploadedFiles } from "@/lib/parsing";
+import { extractSyllabusChapters } from "@/lib/parsing/exam-intelligence";
 import { computeExamLikelihood } from "@/lib/study/exam-likelihood";
 
 export type StrategyPipelineRequest = {
@@ -31,6 +35,7 @@ export type StrategyPipelineRequest = {
     apiKey?: string;
     modelName?: string;
   } | null;
+  clientJobId?: string;
 };
 
 export type StrategyJobState = {
@@ -44,9 +49,6 @@ export type StrategyJobState = {
   result?: StrategyResult;
   error?: string;
 };
-
-const strategyJobRequests = new Map<string, StrategyPipelineRequest>();
-const strategyJobOwners = new Map<string, string>();
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -128,7 +130,7 @@ function mapWithChapterHints(
   result: StrategyResult,
   chapterHints: SyllabusChapterHint[],
   previousPaperText: string,
-  allFiles: UploadedFile[]
+  allFiles: UploadedFile[],
 ): StrategyResult {
   if (!chapterHints.length) {
     return result;
@@ -153,7 +155,7 @@ function mapWithChapterHints(
           .filter((token) => token.length > 3);
         const score = tokens.reduce(
           (sum, token) => (topicText.includes(token) ? sum + 1 : sum),
-          0
+          0,
         );
         return { hint, score };
       })
@@ -217,6 +219,18 @@ function toModelConfig(body: StrategyPipelineRequest): ModelConfig {
   return resolveModelConfig(body);
 }
 
+export function toSafeRequest(request: StrategyPipelineRequest): StrategyPipelineRequest {
+  const safe = { ...request };
+  if (safe.modelConfig?.apiKey) {
+    safe.modelConfig = { ...safe.modelConfig, apiKey: "[REDACTED]" };
+  }
+  return safe;
+}
+
+function hasRedactedApiKey(request: StrategyPipelineRequest): boolean {
+  return request.modelType === "custom" && request.modelConfig?.apiKey === "[REDACTED]";
+}
+
 async function updateJob(userId: string, jobId: string, patch: Partial<StrategyJobState>) {
   await updateStrategyJobDoc(userId, jobId, {
     status: patch.status,
@@ -227,20 +241,31 @@ async function updateJob(userId: string, jobId: string, patch: Partial<StrategyJ
   });
 }
 
-async function runStrategyPipeline(jobId: string) {
-  const jobDoc = await getStrategyJobById(jobId);
+export async function runStrategyPipeline(jobId: string, requestOverride?: StrategyPipelineRequest) {
+  const jobDoc = await getStrategyJobDocById(jobId);
   if (!jobDoc) {
+    console.error(`[strategy-orchestrator] Job ${jobId} not found in Firestore`);
     return;
   }
 
-  const request = strategyJobRequests.get(jobId);
+  const claimed = await claimStrategyJobRun(jobDoc.userId, jobId, 8 * 60_000);
+  if (!claimed) {
+    return;
+  }
+
+  const request = requestOverride ?? jobDoc.request;
   if (!request) {
-    await updateJob(jobDoc.userId, jobId, {
-      status: "failed",
-      stage: "failed",
-      progress: 100,
-      error: "Job request context missing. Please retry strategy generation.",
-    });
+    await markJobFailed(jobDoc.userId, jobId, "Job request context missing. Please retry strategy generation.", "missing_request");
+    return;
+  }
+
+  if (hasRedactedApiKey(request)) {
+    await markJobFailed(
+      jobDoc.userId,
+      jobId,
+      "This custom-model job cannot be recovered because its API key was not persisted. Please start a new session.",
+      "redacted_custom_model_key",
+    );
     return;
   }
 
@@ -286,7 +311,7 @@ async function runStrategyPipeline(jobId: string) {
           chapterHints,
           fileWarnings: parsed.warnings,
         },
-        modelConfig
+        modelConfig,
       ),
       360_000,
       "Strategy generation timed out. Please try again.",
@@ -298,30 +323,30 @@ async function runStrategyPipeline(jobId: string) {
     await updateJob(jobDoc.userId, jobId, { stage: "preparing_study_content", progress: 90, status: "running" });
     const chapterMapped = mapWithChapterHints(normalized, chapterHints, parsed.previousPaperText, allFiles);
 
-    await updateJob(jobDoc.userId, jobId, {
-      status: "complete",
-      stage: "complete",
-      progress: 100,
-      result: {
+    await completeStrategyJob(
+      jobDoc.userId,
+      jobId,
+      {
         ...chapterMapped,
         modelUsed: routedModelLabel,
       },
-    });
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to generate strategy";
-    await updateJob(jobDoc.userId, jobId, {
-      status: "failed",
-      stage: "failed",
-      progress: 100,
-      error: message,
-    });
-  } finally {
-    strategyJobRequests.delete(jobId);
-    strategyJobOwners.delete(jobId);
+    console.error(`[strategy-orchestrator] Job ${jobId} failed:`, error);
+    await markJobFailed(jobDoc.userId, jobId, message, "pipeline_error");
   }
 }
 
 export async function createStrategyJob(userId: string, request: StrategyPipelineRequest): Promise<StrategyJobState> {
+  // Idempotency: check for existing job with same clientJobId
+  if (request.clientJobId) {
+    const existing = await findJobByClientJobId(userId, request.clientJobId);
+    if (existing && existing.status !== "failed") {
+      return toStrategyJobState(existing);
+    }
+  }
+
   const id = `job_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const now = Date.now();
 
@@ -330,11 +355,9 @@ export async function createStrategyJob(userId: string, request: StrategyPipelin
     userId,
     stage: "queued",
     progress: 35,
+    clientJobId: request.clientJobId,
+    request: toSafeRequest(request),
   });
-
-  strategyJobRequests.set(id, request);
-  strategyJobOwners.set(id, userId);
-  void runStrategyPipeline(id);
 
   return {
     id,
@@ -380,11 +403,13 @@ export async function getStrategyJob(userId: string, jobId: string): Promise<Str
   return toStrategyJobState(job);
 }
 
-async function getStrategyJobById(jobId: string): Promise<StrategyJobDoc | null> {
-  const userId = strategyJobOwners.get(jobId);
-  if (!userId) {
+async function getStrategyJobDocById(jobId: string): Promise<StrategyJobDoc | null> {
+  const db = (await import("@/lib/firebase-admin")).getAdminFirestore();
+  const snapshot = await db.collectionGroup("strategyJobs").where("jobId", "==", jobId).limit(1).get();
+
+  if (snapshot.empty) {
     return null;
   }
 
-  return getStrategyJobDoc(userId, jobId);
+  return snapshot.docs[0].data() as StrategyJobDoc;
 }
