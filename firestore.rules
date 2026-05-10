@@ -15,7 +15,8 @@ service cloud.firestore {
     }
 
     match /users/{userId}/strategyJobs/{jobId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow write: if false;
     }
 
     match /users/{userId}/preferences/{prefId} {

@@ -21,6 +21,7 @@ import {
 } from "@/lib/firestore/strategy-jobs";
 import { parseUploadedFiles } from "@/lib/parsing";
 import { extractSyllabusChapters } from "@/lib/parsing/exam-intelligence";
+import { validateStrategyRequest } from "@/lib/server/strategy-request-validation";
 import { computeExamLikelihood } from "@/lib/study/exam-likelihood";
 
 export type StrategyPipelineRequest = {
@@ -256,6 +257,12 @@ export async function runStrategyPipeline(jobId: string, requestOverride?: Strat
   const request = requestOverride ?? jobDoc.request;
   if (!request) {
     await markJobFailed(jobDoc.userId, jobId, "Job request context missing. Please retry strategy generation.", "missing_request");
+    return;
+  }
+
+  const validationError = validateStrategyRequest(request, jobDoc.userId);
+  if (validationError) {
+    await markJobFailed(jobDoc.userId, jobId, validationError, "invalid_request");
     return;
   }
 

@@ -1,4 +1,7 @@
 import {
+  type StrategyResult,
+  type StrategyResultV1,
+  type StudyTopic,
   normalizeStrategyResult,
   slugifyTopic,
   parseChapterTopicTitle,
@@ -7,7 +10,7 @@ import {
 
 describe("normalizeStrategyResult", () => {
   it("normalizes a complete StrategyResult and builds chapters from topics", () => {
-    const input = {
+    const input: StrategyResult = {
       strategySummary: { hoursLeft: 10, estimatedCoverage: "80%", highImpactTopics: 5 },
       highPriority: ["Topic A"],
       mediumPriority: ["Topic B"],
@@ -52,7 +55,7 @@ describe("normalizeStrategyResult", () => {
       ],
     };
 
-    const result = normalizeStrategyResult(input as any, 10, "gemini");
+    const result = normalizeStrategyResult(input, 10, "gemini");
 
     expect(result.strategySummary.hoursLeft).toBe(10);
     expect(result.chapters.length).toBeGreaterThan(0);
@@ -60,7 +63,7 @@ describe("normalizeStrategyResult", () => {
   });
 
   it("normalizes a legacy StrategyResultV1 into a full StrategyResult", () => {
-    const input = {
+    const input: StrategyResultV1 = {
       highPriority: ["Old Topic"],
       mediumPriority: [],
       lowPriority: [],
@@ -68,7 +71,7 @@ describe("normalizeStrategyResult", () => {
       estimatedCoverage: "60%",
     };
 
-    const result = normalizeStrategyResult(input as any, 5, "fallback");
+    const result = normalizeStrategyResult(input, 5, "fallback");
 
     expect(result.strategySummary.hoursLeft).toBe(5);
     expect(result.topics.length).toBeGreaterThan(0);
@@ -77,7 +80,7 @@ describe("normalizeStrategyResult", () => {
   });
 
   it("fills in defaults when strategySummary is missing or incomplete", () => {
-    const input = {
+    const input: Partial<StrategyResult> = {
       highPriority: ["A"],
       mediumPriority: [],
       lowPriority: [],
@@ -85,7 +88,7 @@ describe("normalizeStrategyResult", () => {
       topics: [],
     };
 
-    const result = normalizeStrategyResult(input as any, 8, "test");
+    const result = normalizeStrategyResult(input as StrategyResult, 8, "test");
 
     expect(result.strategySummary.estimatedCoverage).toBe("70%");
     expect(result.efficiencyScore).toBe("70%");
@@ -128,20 +131,46 @@ describe("parseChapterTopicTitle", () => {
 
 describe("inferChapterPriority", () => {
   it("returns high for high weightage or many high-priority topics", () => {
+    const topics: StudyTopic[] = [
+      {
+        slug: "topic-a",
+        title: "Topic A",
+        priority: "high",
+        estimatedTime: "90-120 min",
+        whatToLearn: [],
+        explanation: "",
+        keyExamPoints: [],
+        confidence: "high",
+      },
+    ];
+
     expect(
       inferChapterPriority({
         weightage: "25%",
-        topics: [{ priority: "high" } as any],
-      })
+        topics,
+      }),
     ).toBe("high");
   });
 
   it("returns low for low weightage and low-priority topics", () => {
+    const topics: StudyTopic[] = [
+      {
+        slug: "topic-b",
+        title: "Topic B",
+        priority: "low",
+        estimatedTime: "30-45 min",
+        whatToLearn: [],
+        explanation: "",
+        keyExamPoints: [],
+        confidence: "low",
+      },
+    ];
+
     expect(
       inferChapterPriority({
         weightage: "5%",
-        topics: [{ priority: "low" } as any],
-      })
+        topics,
+      }),
     ).toBe("low");
   });
 });

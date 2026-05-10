@@ -1,17 +1,25 @@
 import { sanitizeChunkForFirestore, getEnabledSourceIds } from "./chunks";
+import type { IndexedChunk } from "./chunks";
 
 describe("sanitizeChunkForFirestore", () => {
   it("strips undefined values but keeps falsy values like 0, false, and empty string", () => {
     const input = {
       text: "hello",
+      sourceType: "Study Material",
+      sourceName: "notes.pdf",
+      section: "Chunk 1",
       sourceId: "abc",
       sourceYear: undefined,
       count: 0,
       flag: false,
       empty: "",
+    } as IndexedChunk & {
+      count: number;
+      flag: boolean;
+      empty: string;
     };
 
-    const result = sanitizeChunkForFirestore(input as any);
+    const result = sanitizeChunkForFirestore(input);
 
     expect(result).toHaveProperty("text", "hello");
     expect(result).toHaveProperty("sourceId", "abc");

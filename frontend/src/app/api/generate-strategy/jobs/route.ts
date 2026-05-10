@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { createStrategyJob, getStrategyJob, type StrategyPipelineRequest } from "@/lib/ai/strategy-orchestrator";
 import { countRunningJobs, findJobByClientJobId } from "@/lib/firestore/strategy-jobs";
 import { RequestAuthError, getAuthenticatedUid } from "@/lib/server/auth";
+import { validateStrategyRequest } from "@/lib/server/strategy-request-validation";
 
 export const runtime = "nodejs";
 
@@ -10,79 +11,12 @@ type CreateJobRequestBody = StrategyPipelineRequest & {
   clientJobId?: string;
 };
 
-const MAX_FILES_PER_CATEGORY = 12;
-const MAX_TEXT_INPUT_LENGTH = 60_000;
-const ALLOWED_FILE_EXTENSIONS = new Set(["pdf", "docx", "ppt", "pptx"]);
-
-function isValidUploadedFileUrl(rawUrl: string, uid: string): boolean {
-  try {
-    const url = new URL(rawUrl);
-    if (url.protocol !== "https:" || url.hostname !== "firebasestorage.googleapis.com") {
-      return false;
-    }
-
-    const objectPath = decodeURIComponent(url.pathname.split("/o/")[1]?.split("/")[0] ?? "");
-    return objectPath.startsWith(`users/${uid}/`);
-  } catch {
-    return false;
-  }
-}
-
-function validateUploadedFiles(
-  files: StrategyPipelineRequest["syllabusFiles"],
-  uid: string,
-  label: string,
-): string | null {
-  if (files.length > MAX_FILES_PER_CATEGORY) {
-    return `Too many ${label} files. Upload ${MAX_FILES_PER_CATEGORY} or fewer.`;
-  }
-
-  for (const file of files) {
-    const extension = file.extension.toLowerCase().replace(".", "");
-    if (!ALLOWED_FILE_EXTENSIONS.has(extension)) {
-      return `${file.name || label} has an unsupported file type.`;
-    }
-    if (!isValidUploadedFileUrl(file.url, uid)) {
-      return `${file.name || label} is not a valid uploaded file for this account.`;
-    }
-  }
-
-  return null;
-}
-
-function validateCreateJobBody(body: CreateJobRequestBody, uid: string): string | null {
-  if (!body.hoursLeft || body.hoursLeft <= 0) {
-    return "Hours left must be greater than zero.";
-  }
-
-  if ((body.syllabusTextInput ?? "").length > MAX_TEXT_INPUT_LENGTH) {
-    return "Syllabus text is too long. Please shorten it and retry.";
-  }
-
-  const syllabusFiles = body.syllabusFiles ?? [];
-  const studyMaterialFiles = body.studyMaterialFiles ?? [];
-  const previousPaperFiles = body.previousPaperFiles ?? [];
-
-  if (!syllabusFiles.length && !body.syllabusTextInput?.trim()) {
-    return "Provide a syllabus file or syllabus text.";
-  }
-  if (!studyMaterialFiles.length) {
-    return "Provide at least one study material file.";
-  }
-
-  return (
-    validateUploadedFiles(syllabusFiles, uid, "syllabus") ??
-    validateUploadedFiles(studyMaterialFiles, uid, "study material") ??
-    validateUploadedFiles(previousPaperFiles, uid, "previous paper")
-  );
-}
-
 export async function POST(request: Request) {
   try {
     const authenticatedUid = await getAuthenticatedUid(request);
     const body = (await request.json()) as CreateJobRequestBody;
 
-    const validationError = validateCreateJobBody(body, authenticatedUid);
+    const validationError = validateStrategyRequest(body, authenticatedUid);
     if (validationError) {
       return NextResponse.json({ error: validationError }, { status: 400 });
     }

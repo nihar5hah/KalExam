@@ -1,4 +1,15 @@
 import { extractYear, toSourceType } from "./index";
+import type { UploadedFile } from "@/lib/ai/types";
+
+function buildFile(category: UploadedFile["category"], name: string): UploadedFile {
+  return {
+    category,
+    name,
+    type: "application/pdf",
+    url: "https://firebasestorage.googleapis.com/v0/b/demo.appspot.com/o/users%2Fuid123%2Fstudy%2Ffile.pdf?alt=media",
+    extension: "pdf",
+  };
+}
 
 describe("extractYear", () => {
   it("extracts 4-digit years starting with 19 or 20 from filenames", () => {
@@ -14,26 +25,18 @@ describe("extractYear", () => {
 
 describe("toSourceType", () => {
   it("classifies previous papers correctly", () => {
-    expect(
-      toSourceType({ category: "previousPapers", name: "test.pdf" } as any)
-    ).toBe("Previous Paper");
+    expect(toSourceType(buildFile("previousPapers", "test.pdf"))).toBe("Previous Paper");
   });
 
   it("classifies question banks by name", () => {
-    expect(
-      toSourceType({ category: "studyMaterial", name: "question bank.pdf" } as any)
-    ).toBe("Question Bank");
+    expect(toSourceType(buildFile("studyMaterial", "question bank.pdf"))).toBe("Question Bank");
   });
 
   it("classifies syllabus files correctly", () => {
-    expect(
-      toSourceType({ category: "syllabus", name: "syllabus.docx" } as any)
-    ).toBe("Syllabus Derived");
+    expect(toSourceType(buildFile("syllabus", "syllabus.docx"))).toBe("Syllabus Derived");
   });
 
   it("defaults to Study Material for regular files", () => {
-    expect(
-      toSourceType({ category: "studyMaterial", name: "chapter1.pdf" } as any)
-    ).toBe("Study Material");
+    expect(toSourceType(buildFile("studyMaterial", "chapter1.pdf"))).toBe("Study Material");
   });
 });
