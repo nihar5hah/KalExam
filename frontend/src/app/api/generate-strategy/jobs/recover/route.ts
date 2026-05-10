@@ -4,6 +4,7 @@ import { runStrategyPipeline } from "@/lib/ai/strategy-orchestrator";
 import { listStaleJobs, markJobFailed, resetJobForRetry } from "@/lib/firestore/strategy-jobs";
 
 export const runtime = "nodejs";
+export const maxDuration = 420;
 
 export async function POST(request: Request) {
   try {
@@ -20,7 +21,7 @@ export async function POST(request: Request) {
     for (const job of staleJobs) {
       if (job.retryCount < job.maxRetries) {
         await resetJobForRetry(job.userId, job.jobId);
-        void runStrategyPipeline(job.jobId);
+        await runStrategyPipeline(job.jobId);
         recovered += 1;
       } else {
         await markJobFailed(job.userId, job.jobId, "Job stalled and exhausted retries", "stale_timeout");

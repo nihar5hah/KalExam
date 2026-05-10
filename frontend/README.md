@@ -233,7 +233,7 @@ src/
 ### In Progress
 - [ ] Cloud Tasks integration to replace in-memory job store for production scalability
 - [ ] Enhanced PDF reports (student name, exam date, generated timestamp)
-- [ ] Persistent session recovery across page refreshes
+- [x] Persistent session recovery across page refreshes
 
 ### Planned
 - [ ] Spaced repetition scheduling

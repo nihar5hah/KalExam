@@ -74,6 +74,8 @@ type SourceIndexResponse = {
 };
 
 const SUPPORTED_EXTENSIONS = new Set(["pdf", "docx", "ppt", "pptx"]);
+const ACTIVE_STRATEGY_JOB_KEY = "kalexam:active-strategy-job";
+const RESUMABLE_JOB_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 
 type ProgressStage =
   | "idle"
@@ -189,7 +191,8 @@ async function uploadCollection(
   return uploaded;
 }
 
-type JobContext = {
+type JobContextData = {
+  clientJobId: string;
   uploadedSyllabus: UploadedFile[];
   uploadedMaterial: UploadedFile[];
   uploadedPrevious: UploadedFile[];
@@ -199,7 +202,130 @@ type JobContext = {
   customConfig: CustomProviderConfig;
   examDate: string;
   youtubeUrlsInput: string;
-} | null;
+};
+
+type JobContext = JobContextData | null;
+
+type PersistedStrategyJob = {
+  jobId: string;
+  userId: string;
+  createdAt: number;
+  context: JobContextData;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isModelType(value: unknown): value is ModelType {
+  return value === "gemini" || value === "custom";
+}
+
+function isCustomProviderConfig(value: unknown): value is CustomProviderConfig {
+  return (
+    isRecord(value) &&
+    typeof value.baseUrl === "string" &&
+    typeof value.apiKey === "string" &&
+    typeof value.modelName === "string"
+  );
+}
+
+function isUploadedFile(value: unknown): value is UploadedFile {
+  return (
+    isRecord(value) &&
+    typeof value.name === "string" &&
+    typeof value.type === "string" &&
+    typeof value.url === "string" &&
+    typeof value.extension === "string" &&
+    (value.category === "syllabus" ||
+      value.category === "studyMaterial" ||
+      value.category === "previousPapers")
+  );
+}
+
+function isUploadedFileArray(value: unknown): value is UploadedFile[] {
+  return Array.isArray(value) && value.every(isUploadedFile);
+}
+
+function isJobContextData(value: unknown): value is JobContextData {
+  return (
+    isRecord(value) &&
+    typeof value.clientJobId === "string" &&
+    isUploadedFileArray(value.uploadedSyllabus) &&
+    isUploadedFileArray(value.uploadedMaterial) &&
+    isUploadedFileArray(value.uploadedPrevious) &&
+    typeof value.normalizedSyllabusText === "string" &&
+    typeof value.hoursLeft === "number" &&
+    isModelType(value.modelType) &&
+    isCustomProviderConfig(value.customConfig) &&
+    typeof value.examDate === "string" &&
+    typeof value.youtubeUrlsInput === "string"
+  );
+}
+
+function readPersistedStrategyJob(userId: string): PersistedStrategyJob | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_STRATEGY_JOB_KEY);
+    if (!raw) {
+      return null;
+    }
+
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.jobId !== "string" ||
+      typeof parsed.userId !== "string" ||
+      typeof parsed.createdAt !== "number" ||
+      !isJobContextData(parsed.context)
+    ) {
+      sessionStorage.removeItem(ACTIVE_STRATEGY_JOB_KEY);
+      return null;
+    }
+
+    if (parsed.userId !== userId || Date.now() - parsed.createdAt > RESUMABLE_JOB_MAX_AGE_MS) {
+      sessionStorage.removeItem(ACTIVE_STRATEGY_JOB_KEY);
+      return null;
+    }
+
+    return {
+      jobId: parsed.jobId,
+      userId: parsed.userId,
+      createdAt: parsed.createdAt,
+      context: parsed.context,
+    };
+  } catch {
+    sessionStorage.removeItem(ACTIVE_STRATEGY_JOB_KEY);
+    return null;
+  }
+}
+
+function persistStrategyJob(jobId: string, userId: string, context: JobContextData): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  sessionStorage.setItem(
+    ACTIVE_STRATEGY_JOB_KEY,
+    JSON.stringify({
+      jobId,
+      userId,
+      createdAt: Date.now(),
+      context,
+    } satisfies PersistedStrategyJob),
+  );
+}
+
+function clearPersistedStrategyJob(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  sessionStorage.removeItem(ACTIVE_STRATEGY_JOB_KEY);
+}
 
 export function UploadForm() {
   const router = useRouter();
@@ -224,6 +350,7 @@ export function UploadForm() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [progressStage, setProgressStage] = useState<ProgressStage>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [resumeMessage, setResumeMessage] = useState<string | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
 
   const jobContextRef = useRef<JobContext>(null);
@@ -263,6 +390,63 @@ export function UploadForm() {
       }, 40);
     });
   }, [uploadProgress]);
+
+  const triggerStrategyJobRun = useCallback(async (jobId: string, context: JobContextData) => {
+    if (!user) {
+      throw new Error("You must be signed in to generate a session.");
+    }
+
+    const token = await user.getIdToken();
+    const response = await fetch("/api/generate-strategy/jobs/run", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        jobId,
+        request: {
+          clientJobId: context.clientJobId,
+          hoursLeft: context.hoursLeft,
+          syllabusFiles: context.uploadedSyllabus,
+          syllabusTextInput: context.normalizedSyllabusText,
+          studyMaterialFiles: context.uploadedMaterial,
+          previousPaperFiles: context.uploadedPrevious,
+          modelType: context.modelType,
+          modelConfig: context.modelType === "custom" ? context.customConfig : null,
+        },
+      }),
+    });
+
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({ error: "Unable to run strategy job" }));
+      throw new Error(String(errorData.error || "Unable to run strategy job"));
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user || activeJobId || jobContextRef.current) {
+      return;
+    }
+
+    const persisted = readPersistedStrategyJob(user.uid);
+    if (!persisted) {
+      return;
+    }
+
+    jobContextRef.current = persisted.context;
+    setResumeMessage("Recovered your in-progress generation.");
+    setLoading(true);
+    setProgressStage("extracting");
+    setUploadProgress(35);
+    setActiveJobId(persisted.jobId);
+
+    void triggerStrategyJobRun(persisted.jobId, persisted.context).catch((runError) => {
+      const message = runError instanceof Error ? runError.message : "Unable to resume session generation.";
+      setError(message);
+      setLoading(false);
+    });
+  }, [activeJobId, triggerStrategyJobRun, user]);
 
   // Update progress UI from hook state
   useEffect(() => {
@@ -552,6 +736,7 @@ export function UploadForm() {
 
         await animateProgressTo(100, 500);
         setProgressStage("done");
+        clearPersistedStrategyJob();
 
         const studyModelContext =
           jobModelType === "custom"
@@ -583,6 +768,8 @@ export function UploadForm() {
   // Handle job failure from hook
   useEffect(() => {
     if (jobError) {
+      clearPersistedStrategyJob();
+      jobContextRef.current = null;
       setError(jobError);
       setLoading(false);
       setActiveJobId(null);
@@ -599,10 +786,12 @@ export function UploadForm() {
 
   async function handleGenerateStrategy() {
     setError(null);
+    setResumeMessage(null);
     setUploadProgress(0);
     setProgressStage("idle");
     setActiveJobId(null);
     jobContextRef.current = null;
+    clearPersistedStrategyJob();
 
     const normalizedSyllabusText = syllabusTextInput.trim();
 
@@ -707,8 +896,8 @@ export function UploadForm() {
 
       const createdJob = (await jobResponse.json()) as CreateStrategyJobApiResponse;
 
-      // Store context for post-completion handling
-      jobContextRef.current = {
+      const jobContext: JobContextData = {
+        clientJobId,
         uploadedSyllabus,
         uploadedMaterial,
         uploadedPrevious,
@@ -720,28 +909,14 @@ export function UploadForm() {
         youtubeUrlsInput,
       };
 
+      jobContextRef.current = jobContext;
+      persistStrategyJob(createdJob.jobId, user.uid, jobContext);
+
       setActiveJobId(createdJob.jobId);
-      void fetch("/api/generate-strategy/jobs/run", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          jobId: createdJob.jobId,
-          request: {
-            clientJobId,
-            hoursLeft,
-            syllabusFiles: uploadedSyllabus,
-            syllabusTextInput: normalizedSyllabusText,
-            studyMaterialFiles: uploadedMaterial,
-            previousPaperFiles: uploadedPrevious,
-            modelType,
-            modelConfig: modelType === "custom" ? customConfig : null,
-          },
-        }),
-      }).catch((runError) => {
-        console.error("[UploadForm] strategy job runner request failed:", runError);
+      void triggerStrategyJobRun(createdJob.jobId, jobContext).catch((runError) => {
+        const message = runError instanceof Error ? runError.message : "Unable to start session generation.";
+        setError(message);
+        setLoading(false);
       });
     } catch (caughtError) {
       const message =
@@ -891,6 +1066,7 @@ export function UploadForm() {
         />
 
         {error ? <p className="text-sm text-red-300">{error}</p> : null}
+        {resumeMessage && !error ? <p className="text-sm text-emerald-300">{resumeMessage}</p> : null}
 
         {isJobRunning ? (
           <div className="space-y-2">
