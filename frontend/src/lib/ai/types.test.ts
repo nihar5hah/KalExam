@@ -79,7 +79,7 @@ describe("normalizeStrategyResult", () => {
     expect(result.modelUsed).toBe("fallback");
   });
 
-  it("fills in defaults when strategySummary is missing or incomplete", () => {
+  it("does not invent coverage when the strategy summary is missing or incomplete", () => {
     const input: Partial<StrategyResult> = {
       highPriority: ["A"],
       mediumPriority: [],
@@ -90,8 +90,8 @@ describe("normalizeStrategyResult", () => {
 
     const result = normalizeStrategyResult(input as StrategyResult, 8, "test");
 
-    expect(result.strategySummary.estimatedCoverage).toBe("70%");
-    expect(result.efficiencyScore).toBe("70%");
+    expect(result.strategySummary.estimatedCoverage).toBe("Not estimated");
+    expect(result.efficiencyScore).toBe("Not estimated");
   });
 });
 
@@ -173,4 +173,26 @@ describe("inferChapterPriority", () => {
       }),
     ).toBe("low");
   });
+});
+
+it("keeps chapters if the model omits a summary, with unique, link-safe topics", () => {
+  const partial = {
+    chapters: [
+      { chapterTitle: "A", topics: [{ title: "First", slug: "a/b" }] },
+      { chapterTitle: "B", topics: [{ title: "Second", slug: "a/b" }] },
+    ],
+  };
+  const strategy = normalizeStrategyResult(partial as StrategyResult, 3, "test");
+  expect(strategy.topics.map((topic) => topic.title)).toEqual(["First", "Second"]);
+  expect(strategy.topics.every((topic) => !topic.slug.includes("/"))).toBe(true);
+  expect(new Set(strategy.topics.map((topic) => topic.slug)).size).toBe(2);
+  expect(normalizeStrategyResult(strategy, 3, "test").topics).toEqual(strategy.topics);
+});
+
+it("shows a single estimate when both ends of the chapter range agree", () => {
+  const plan = normalizeStrategyResult({
+    highPriority: ["Alpha", "Beta"], mediumPriority: ["Gamma"], lowPriority: ["Delta"],
+    studyOrder: [], estimatedCoverage: "85%",
+  }, 5, "test");
+  expect(plan.chapters[0].estimatedTime).toBe("4 hours");
 });

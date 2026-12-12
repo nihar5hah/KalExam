@@ -28,8 +28,7 @@ export async function POST(request: Request) {
     await batch.commit();
 
     return NextResponse.json({ deleted: snapshot.size });
-  } catch (error) {
-    console.error("[api/jobs/sweep] error:", error);
+  } catch {
     return NextResponse.json({ error: "Sweep failed" }, { status: 500 });
   }
 }

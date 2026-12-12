@@ -1,0 +1,160 @@
+.scene, .workspace {
+  --ink: #09090b;
+  position: relative;
+  isolation: isolate;
+  min-height: 100dvh;
+  color: white;
+  background: var(--ink);
+  letter-spacing: -.015em;
+}
+
+.scene { overflow: clip; }
+
+/* Keep the light still when the sample plan expands. */
+.scene::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+  inset: 0 0 auto;
+  height: clamp(49rem, 60vw, 56rem);
+  background:
+    linear-gradient(to bottom, transparent 78%, var(--ink) 99%),
+    url("/ember.svg") center / 100% 100% no-repeat;
+}
+
+.workspace::before {
+  content: "";
+  position: fixed;
+  z-index: -1;
+  pointer-events: none;
+  inset: 0 0 auto;
+  height: 37rem;
+  background:
+    linear-gradient(to bottom, #09090b8a 0%, #09090b99 36%, var(--ink) 96%),
+    url("/ember.svg") right 30% / max(62rem, 100%) 120% no-repeat;
+}
+
+.glass, .panel {
+  position: relative;
+  background:
+    linear-gradient(157deg, #ffffff22, #ffffff05 52%, #ffffff17),
+    rgb(27 24 26 / 43%);
+  -webkit-backdrop-filter: blur(26px) saturate(150%);
+  backdrop-filter: blur(26px) saturate(150%);
+  box-shadow:
+    inset 0 2px 3px #ffffff25, inset 0 -2px 3px #ffffff17,
+    0 8px 28px #08030129;
+}
+
+.glass::before, .panel::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(162deg, #ffffffa1, #ffffff2b 28%, #ffffff14 60%, #ffdec39c);
+  mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+.primary {
+  background: linear-gradient(170deg, #ffc180 0%, #ff982d 47%, #ff7919 100%);
+  color: #261000;
+  box-shadow:
+    inset 0 1px 1px #fff9, inset 0 -2px 3px #9c370040,
+    0 6px 26px -8px #ff6a0066;
+}
+
+.primary, .secondary {
+  transition: filter 180ms, transform 180ms;
+}
+
+.primary:hover, .secondary:hover {
+  filter: brightness(1.12);
+}
+
+.primary:active, .secondary:active {
+  transform: scale(.97);
+}
+
+.headline {
+  font-size: clamp(2.65rem, 12.8vw, 5.5rem);
+  line-height: 1.03;
+  font-weight: 650;
+  letter-spacing: -.058em;
+  text-wrap: balance;
+}
+
+.headline span {
+  color: #ff9e53;
+  background: linear-gradient(112deg, #ffdbab 2%, #ff9e53 42%, #ff751c 92%);
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.panel {
+  border-radius: 1.75rem;
+  background-color: rgb(16 16 20 / 72%);
+}
+
+.tabs [aria-current="page"], .tabs [aria-pressed="true"] {
+  color: #fff;
+  background: linear-gradient(165deg, #ffffff2e, #ffffff0e);
+  box-shadow: inset 0 1px 1px #ffffff59, inset 0 -1px 2px #ffdbb733, 0 3px 7px #0002;
+}
+
+.tabs [aria-current="page"] svg, .tabs [aria-pressed="true"] svg {
+  color: #ffb567;
+}
+
+.form {
+  background-color: rgb(20 17 18 / 66%);
+}
+
+.form input {
+  background: rgb(0 0 0 / 24%);
+  box-shadow: inset 0 2px 4px #0002;
+}
+
+@media (min-width: 1024px) {
+  .headline { font-size: clamp(4rem, 6.65vw, 5.65rem); }
+}
+
+@media (max-width: 1023px) {
+  .workspace::before {
+    background-position: center, 65% top;
+    opacity: .68;
+  }
+
+  .scene::before {
+    height: 76rem;
+    background:
+      linear-gradient(to bottom, #0a090bcc 0%, #0a090bdd 25%, transparent 65%, var(--ink) 97%),
+      url("/ember.svg") 65% center / auto 100% no-repeat;
+  }
+}
+
+@media (max-width: 640px) {
+  .scene::before {
+    height: 67rem;
+    background-size: 100% 100%, 70rem 100%;
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass, .panel { background-color: #1b1617; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .primary:active, .secondary:active { transform: none; }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass, .panel { background: #1b1617; -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+
+@media (forced-colors: active) {
+  .headline span { -webkit-text-fill-color: currentColor; }
+}

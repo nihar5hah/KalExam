@@ -1,26 +1,21 @@
-import { useCallback, useState } from "react";
+import { useCallback } from "react";
 
 import { useAuth } from "@/components/AuthProvider";
+import { getSessionModel, type StudyModelPayload } from "@/components/hooks/study-types";
 
-import { StudyModelPayload } from "./study-types";
+const defaultModel: StudyModelPayload = { modelType: "gemini" };
 
-export function useModelSelection() {
+export function useModelSelection(strategyId: string): {
+  modelPayload: StudyModelPayload;
+  getAuthHeaders: () => Promise<Record<string, string>>;
+} {
   const { user } = useAuth();
-
-  const [modelPayload, setModelPayload] = useState<StudyModelPayload>({ modelType: "gemini" });
-
   const getAuthHeaders = useCallback(async () => {
-    const headers: Record<string, string> = {
+    if (!user) throw new Error("Sign in to continue studying.");
+    return {
       "Content-Type": "application/json",
+      Authorization: `Bearer ${await user.getIdToken()}`,
     };
-
-    if (user) {
-      const token = await user.getIdToken();
-      headers.Authorization = `Bearer ${token}`;
-    }
-
-    return headers;
   }, [user]);
-
-  return { modelPayload, setModelPayload, getAuthHeaders };
+  return { modelPayload: getSessionModel(strategyId) ?? defaultModel, getAuthHeaders };
 }

@@ -1,107 +1,36 @@
 import { useState } from "react";
 
-import { StudyTopic, UploadedFile } from "@/lib/ai/types";
-import { StrategyResult } from "@/lib/ai/types";
-import { recordAiTelemetryInSession, recordQuizAttemptInSession } from "@/lib/firestore/study-sessions";
+import { requestStudy, type ExamModeApiResponse, type StudyContext } from "@/components/hooks/study-types";
 
-import {
-  ExamModeApiResponse,
-  formatExamTimeRemaining,
-} from "./study-types";
+export function useExamMode(context: StudyContext): {
+  exam: ExamModeApiResponse | null;
+  loading: boolean;
+  error: string;
+  generate: () => Promise<void>;
+} {
+  const [exam, setExam] = useState<ExamModeApiResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
 
-export type UseExamModeParams = {
-  uid: string | undefined;
-  strategyId: string | null;
-  topic: StudyTopic | null;
-  contextFiles: UploadedFile[];
-  modelPayload: import("./study-types").StudyModelPayload;
-  activeChapterTitle: string | undefined;
-  sessionExamDate: string | null;
-  strategy: StrategyResult | null;
-  getAuthHeaders: () => Promise<Record<string, string>>;
-  showResultToast: <T>(context: string, result: import("@/lib/firestore/error-handling").FirestoreResult<T>) => void;
-};
-
-export function useExamMode({
-  uid,
-  strategyId,
-  topic,
-  contextFiles,
-  modelPayload,
-  activeChapterTitle,
-  sessionExamDate,
-  strategy,
-  getAuthHeaders,
-  showResultToast,
-}: UseExamModeParams) {
-  const [examMode, setExamMode] = useState<ExamModeApiResponse | null>(null);
-  const [examModeLoading, setExamModeLoading] = useState(false);
-
-  async function handleExamMode() {
-    if (!topic || !contextFiles.length) {
-      return;
-    }
-
-    setExamModeLoading(true);
-
+  async function generate() {
+    if (loading) return;
+    setLoading(true);
+    setError("");
     try {
-      const examTimeRemaining = formatExamTimeRemaining(sessionExamDate, strategy?.strategySummary?.hoursLeft);
-      const response = await fetch("/api/study/exam-mode", {
-        method: "POST",
-        headers: await getAuthHeaders(),
-        body: JSON.stringify({
-          topic: topic.title,
-          files: contextFiles,
-          currentChapter: activeChapterTitle ?? topic.chapterTitle,
-          examTimeRemaining,
-          studyMode: "exam_mode",
-          examMode: true,
-          userIntent: "generate likely exam questions",
-          userId: uid,
-          strategyId,
-          ...modelPayload,
-        }),
+      const data = await requestStudy<ExamModeApiResponse>(context, "exam-mode", {
+        studyMode: "exam_mode", userIntent: "generate likely exam questions",
       });
-
-      if (!response.ok) {
-        setExamMode(null);
-        return;
+      if (!data.likelyQuestions?.length) {
+        throw new Error("No exam questions available");
       }
-
-      const data = (await response.json()) as ExamModeApiResponse;
-      setExamMode(data);
-      if (data.routingMeta && uid && strategyId) {
-        void recordAiTelemetryInSession(uid, strategyId, {
-          taskType: data.routingMeta.taskType,
-          modelUsed: data.routingMeta.modelUsed,
-          latencyMs: data.routingMeta.latencyMs,
-          cacheHit: false,
-          fallbackTriggered: data.routingMeta.fallbackTriggered,
-          fallbackReason: data.routingMeta.fallbackReason,
-        }).then((result) => {
-          if (!result.success) {
-            showResultToast("recordAiTelemetryInSession", result);
-          }
-        });
-      }
-
-      if (uid && strategyId && topic) {
-        const quizResult = await recordQuizAttemptInSession(uid, strategyId, topic.slug, {
-          score: data.readinessScore,
-          durationSeconds: 120,
-        });
-        if (!quizResult.success) {
-          showResultToast("recordQuizAttemptInSession", quizResult);
-        }
-      }
+      // The model's estimate is not a quiz attempt.
+      setExam(data);
+    } catch {
+      setError("We couldn’t generate exam questions. Check your sources and try again.");
     } finally {
-      setExamModeLoading(false);
+      setLoading(false);
     }
   }
 
-  function resetExamMode() {
-    setExamMode(null);
-  }
-
-  return { examMode, examModeLoading, handleExamMode, resetExamMode };
+  return { exam, loading, error, generate };
 }

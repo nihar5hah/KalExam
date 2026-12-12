@@ -1,12 +1,12 @@
 import { generateStrategy } from "@/lib/ai/ai-client";
 import { FAST_MODEL, resolveModelConfig } from "@/lib/ai/modelRouter";
 import {
-  ModelConfig,
-  StrategyResult,
-  SyllabusChapterHint,
-  TopicPriority,
-  UploadedFile,
-  normalizeStrategyResult,
+  inferChapterEstimatedTime,
+  studyMinutes,
+  type StrategyResult,
+  type SyllabusChapterHint,
+  type TopicPriority,
+  type UploadedFile,
 } from "@/lib/ai/types";
 import {
   completeStrategyJob,
@@ -49,24 +49,19 @@ export type StrategyJobState = {
   updatedAt: number;
   result?: StrategyResult;
   error?: string;
+  request?: Omit<StrategyPipelineRequest, "modelConfig">;
 };
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(message));
-    }, timeoutMs);
-
-    promise
-      .then((value) => {
-        clearTimeout(timer);
-        resolve(value);
-      })
-      .catch((error) => {
-        clearTimeout(timer);
-        reject(error);
-      });
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
   });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function parseWeightage(weightage?: string): number {
@@ -116,17 +111,6 @@ function hasTokenHit(target: string, chapterTitle: string): boolean {
   return tokens.some((token) => normalized.includes(token));
 }
 
-function toChapterTime(priority: TopicPriority, topicCount: number): string {
-  const count = Math.max(topicCount, 1);
-  if (priority === "high") {
-    return `${Math.max(2, count)}-${Math.max(3, count + 1)} hours`;
-  }
-  if (priority === "medium") {
-    return `${Math.max(1, count)}-${Math.max(2, count)} hours`;
-  }
-  return "45-90 min";
-}
-
 function mapWithChapterHints(
   result: StrategyResult,
   chapterHints: SyllabusChapterHint[],
@@ -139,11 +123,11 @@ function mapWithChapterHints(
 
   const hints = [...chapterHints].sort((a, b) => a.chapterNumber - b.chapterNumber);
   const mappedTopics = result.topics.map((topic) => {
-    if (topic.chapterNumber && hints.some((hint) => hint.chapterNumber === topic.chapterNumber)) {
-      const matchedHint = hints.find((hint) => hint.chapterNumber === topic.chapterNumber);
+    const matchedHint = hints.find((hint) => hint.chapterNumber === topic.chapterNumber);
+    if (matchedHint && topic.chapterTitle !== "General Revision") {
       return {
         ...topic,
-        chapterTitle: matchedHint?.chapterTitle ?? topic.chapterTitle,
+        chapterTitle: matchedHint.chapterTitle,
       };
     }
 
@@ -191,10 +175,10 @@ function mapWithChapterHints(
         highLikelihoodQuestions: chapterTopics.filter((topic) => topic.priority === "high").length,
         averageLikelihood: likelihood.score,
       },
-      materialWarning: hint.materialAvailable ? undefined : "Material not uploaded for this chapter.",
+      materialWarning: hint.materialAvailable ? undefined : "Could not match this heading to your notes. Check the source before revising.",
       priority,
-      estimatedTime: toChapterTime(priority, chapterTopics.length),
-      topics: hint.materialAvailable ? chapterTopics : [],
+      estimatedTime: inferChapterEstimatedTime(priority, chapterTopics.length),
+      topics: chapterTopics,
     };
   });
 
@@ -208,6 +192,46 @@ function mapWithChapterHints(
   };
 }
 
+function fitStudyBudget(plan: StrategyResult, hoursLeft: number): StrategyResult {
+  const budget = Math.round(hoursLeft * 60);
+  const minutes = new Map<string, number>();
+  let total = 0;
+  for (const topic of plan.topics) {
+    const duration = studyMinutes(topic.estimatedTime);
+    if (duration > 0) minutes.set(topic.slug, duration);
+    total += duration;
+  }
+
+  if (minutes.size !== plan.topics.length || total > budget) {
+    // Round cumulative shares so individual topics always sum to the available minutes.
+    const weight = plan.topics.reduce((sum, topic) => sum + topicPriorityScore(topic.priority), 0);
+    let usedWeight = 0;
+    let assigned = 0;
+    for (const topic of plan.topics) {
+      usedWeight += topicPriorityScore(topic.priority);
+      const end = Math.round(budget * usedWeight / weight);
+      minutes.set(topic.slug, end - assigned);
+      assigned = end;
+    }
+  }
+
+  const chapters = plan.chapters.map((chapter) => {
+    let duration = 0;
+    const topics = chapter.topics.map((topic) => {
+      const time = minutes.get(topic.slug) ?? 0;
+      duration += time;
+      return { ...topic, estimatedTime: time ? `${time} min` : "Optional" };
+    });
+    return { ...chapter, estimatedTime: duration ? `${duration} min` : "Optional", topics };
+  });
+  return {
+    ...plan,
+    chapters,
+    topics: chapters.flatMap((chapter) => chapter.topics),
+    strategySummary: { ...plan.strategySummary, hoursLeft },
+  };
+}
+
 function getModelLabel(body: StrategyPipelineRequest): string {
   if (body.modelType === "custom") {
     return body.modelConfig?.modelName ?? "Custom Model";
@@ -216,16 +240,12 @@ function getModelLabel(body: StrategyPipelineRequest): string {
   return FAST_MODEL;
 }
 
-function toModelConfig(body: StrategyPipelineRequest): ModelConfig {
-  return resolveModelConfig(body);
-}
-
 export function toSafeRequest(request: StrategyPipelineRequest): StrategyPipelineRequest {
-  const safe = { ...request };
-  if (safe.modelConfig?.apiKey) {
-    safe.modelConfig = { ...safe.modelConfig, apiKey: "[REDACTED]" };
-  }
-  return safe;
+  const config = request.modelType === "custom" ? request.modelConfig : null;
+  return {
+    ...request,
+    modelConfig: config ? { baseUrl: config.baseUrl, modelName: config.modelName, apiKey: "[REDACTED]" } : null,
+  };
 }
 
 function hasRedactedApiKey(request: StrategyPipelineRequest): boolean {
@@ -242,19 +262,19 @@ async function updateJob(userId: string, jobId: string, patch: Partial<StrategyJ
   });
 }
 
-export async function runStrategyPipeline(jobId: string, requestOverride?: StrategyPipelineRequest) {
-  const jobDoc = await getStrategyJobDocById(jobId);
-  if (!jobDoc) {
-    console.error(`[strategy-orchestrator] Job ${jobId} not found in Firestore`);
-    return;
-  }
-
+export async function runStrategyPipeline(
+  jobDoc: StrategyJobDoc,
+  customConfig?: StrategyPipelineRequest["modelConfig"],
+): Promise<void> {
+  const { jobId } = jobDoc;
   const claimed = await claimStrategyJobRun(jobDoc.userId, jobId, 8 * 60_000);
   if (!claimed) {
     return;
   }
 
-  const request = requestOverride ?? jobDoc.request;
+  const request = jobDoc.request?.modelType === "custom" && customConfig
+    ? { ...jobDoc.request, modelConfig: customConfig }
+    : jobDoc.request;
   if (!request) {
     await markJobFailed(jobDoc.userId, jobId, "Job request context missing. Please retry strategy generation.", "missing_request");
     return;
@@ -283,20 +303,22 @@ export async function runStrategyPipeline(jobId: string, requestOverride?: Strat
     const studyMaterialFiles = body.studyMaterialFiles ?? [];
     const previousPaperFiles = body.previousPaperFiles ?? [];
 
-    if (!body.hoursLeft || body.hoursLeft <= 0) {
-      throw new Error("Invalid hoursLeft");
-    }
-
-    if ((!syllabusFiles.length && !syllabusTextInput) || !studyMaterialFiles.length) {
-      throw new Error("Provide syllabus files or syllabus text, and at least one study material file.");
-    }
-
-    const modelConfig = toModelConfig(body);
+    const modelConfig = resolveModelConfig(body);
     const allFiles = [...syllabusFiles, ...studyMaterialFiles, ...previousPaperFiles];
 
     await updateJob(jobDoc.userId, jobId, { stage: "extracting_text", progress: 45, status: "running" });
     const parsed = await parseUploadedFiles(allFiles);
     const mergedSyllabusText = [parsed.syllabusText, syllabusTextInput].filter(Boolean).join("\n\n").trim();
+    if (!mergedSyllabusText || !parsed.materialText) {
+      const missing = !mergedSyllabusText ? "syllabus" : "study material";
+      await markJobFailed(
+        jobDoc.userId,
+        jobId,
+        `We couldn't read your ${missing}. Use a document with selectable text and try again.`,
+        "unreadable_files",
+      );
+      return;
+    }
     const chapterHints = extractSyllabusChapters(mergedSyllabusText, parsed.materialText);
 
     await updateJob(jobDoc.userId, jobId, { stage: "analyzing_chapters", progress: 62, status: "running" });
@@ -325,22 +347,24 @@ export async function runStrategyPipeline(jobId: string, requestOverride?: Strat
     );
 
     const routedModelLabel = strategy.modelUsed?.trim() || configuredModelLabel;
-    const normalized = normalizeStrategyResult(strategy, body.hoursLeft, routedModelLabel);
 
     await updateJob(jobDoc.userId, jobId, { stage: "preparing_study_content", progress: 90, status: "running" });
-    const chapterMapped = mapWithChapterHints(normalized, chapterHints, parsed.previousPaperText, allFiles);
+    const chapterMapped = mapWithChapterHints(strategy, chapterHints, parsed.previousPaperText, allFiles);
 
     await completeStrategyJob(
       jobDoc.userId,
       jobId,
       {
-        ...chapterMapped,
+        ...fitStudyBudget(chapterMapped, body.hoursLeft),
         modelUsed: routedModelLabel,
       },
     );
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unable to generate strategy";
-    console.error(`[strategy-orchestrator] Job ${jobId} failed:`, error);
+    const message = error instanceof Error && error.message.includes("timed out")
+      ? "Strategy generation timed out. Please try again."
+      : request.modelType === "custom"
+        ? "Unable to generate a plan. Check your provider URL, model and API key, then retry."
+        : "Unable to generate a plan right now. Please retry.";
     await markJobFailed(jobDoc.userId, jobId, message, "pipeline_error");
   }
 }
@@ -401,22 +425,24 @@ function toStrategyJobState(job: StrategyJobDoc): StrategyJobState {
   };
 }
 
-export async function getStrategyJob(userId: string, jobId: string): Promise<StrategyJobState | null> {
+export async function getStrategyJob(userId: string, jobId: string, resume = false): Promise<StrategyJobState | null> {
   const job = await getStrategyJobDoc(userId, jobId);
   if (!job || job.userId !== userId) {
     return null;
   }
 
-  return toStrategyJobState(job);
-}
-
-async function getStrategyJobDocById(jobId: string): Promise<StrategyJobDoc | null> {
-  const db = (await import("@/lib/firebase-admin")).getAdminFirestore();
-  const snapshot = await db.collectionGroup("strategyJobs").where("jobId", "==", jobId).limit(1).get();
-
-  if (snapshot.empty) {
-    return null;
+  const state = toStrategyJobState(job);
+  if (resume && job.request) {
+    const { hoursLeft, syllabusFiles, syllabusTextInput, studyMaterialFiles, previousPaperFiles, modelType } = job.request;
+    state.request = {
+      hoursLeft,
+      syllabusFiles,
+      syllabusTextInput,
+      studyMaterialFiles,
+      previousPaperFiles,
+      modelType,
+      clientJobId: job.clientJobId,
+    };
   }
-
-  return snapshot.docs[0].data() as StrategyJobDoc;
+  return state;
 }

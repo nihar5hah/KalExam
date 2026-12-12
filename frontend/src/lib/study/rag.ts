@@ -15,7 +15,7 @@ import {
 } from "@/lib/ai/modelRouter";
 import { generateWithGeminiModel } from "@/lib/ai/providers/gemini";
 import { getIndexedChunksAdmin } from "@/lib/firestore/chunks-admin";
-import { parseUploadedFiles } from "@/lib/parsing";
+import { parseUploadedFiles, sourceId } from "@/lib/parsing";
 import { ParsedSourceChunk } from "@/lib/parsing/types";
 import { computeExamLikelihood, examLikelihoodLabel } from "@/lib/study/exam-likelihood";
 import { FALLBACK_MESSAGE } from "@/lib/study/constants";
@@ -43,6 +43,9 @@ const STOP_WORDS = new Set([
   "topic",
   "exam",
   "study",
+  "questions",
+  "likely",
+  "quiz",
 ]);
 
 export type TopicStudyContent = {
@@ -170,10 +173,11 @@ const DOCUMENT_SOURCE_TYPES = new Set<RetrievalSourceKind>(["pdf", "docx", "ppt"
 
 export function tokenize(text: string): string[] {
   return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
     .split(/\s+/)
-    .filter((word) => word.length > 2 && !STOP_WORDS.has(word));
+    .filter((word) => word.length > 2 || /^[A-Z]{2}$/.test(word))
+    .map((word) => word.toLowerCase())
+    .filter((word) => !STOP_WORDS.has(word));
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
@@ -416,6 +420,7 @@ export function scoreChunk(chunk: string, tokens: string[]): number {
       return score;
     }
 
+    if (token.length === 2 && !normalizedChunk.split(/[^a-z0-9]+/).includes(token)) return score;
     const exactMatches = normalizedChunk.split(token).length - 1;
     return score + Math.max(1, exactMatches);
   }, 0);
@@ -833,90 +838,50 @@ async function getTopChunks(
 
   if (options?.userId && options.strategyId) {
     try {
-      const indexedBundle = await getIndexedChunksAdmin(options.userId, options.strategyId);
-      sourceTypeMap = indexedBundle.sourceTypeMap;
-      enabledSourceIds = indexedBundle.enabledSourceIds;
-      enabledSourceTitleToId = indexedBundle.enabledSourceTitleToId;
-
-      if (!enabledSourceIds.size) {
-        return {
-          chunks: [],
-          formattedContext: "",
-          citations: [],
-          score: 0,
-          materialCoverage: 0,
-          examLikelihood: {
-            score: 0,
-            label: examLikelihoodLabel(0),
-          },
-          topPreviousPaperChunk: undefined,
-          usedVideoContext: false,
-          retrievalMeta: {
-            usedParseFallback: false,
-            warnings: retrievalWarnings,
-          },
-          retrievedChunks: options?.debugRetrieval
-            ? []
-            : undefined,
-        };
-      }
-
-      if (indexedBundle.chunks.length) {
-        parsedContextChunks = indexedBundle.chunks.map((chunk) => ({
+      const bundle = await getIndexedChunksAdmin(options.userId, options.strategyId);
+      sourceTypeMap = bundle.sourceTypeMap;
+      enabledSourceIds = bundle.enabledSourceIds;
+      enabledSourceTitleToId = bundle.enabledSourceTitleToId;
+      parsedContextChunks = bundle.chunks
+        .filter((chunk) => bundle.enabledSourceIds.has(chunk.sourceId))
+        .map((chunk) => ({
           sourceId: chunk.sourceId,
           chunk,
-          sourceKind: inferSourceKind(chunk, indexedBundle.sourceTypeMap, chunk.sourceId),
+          sourceKind: inferSourceKind(chunk, bundle.sourceTypeMap, chunk.sourceId),
         }));
-      } else if (enabledSourceIds.size > 0) {
-        retrievalWarnings.push("indexed_chunks_empty_despite_sources");
-        console.warn("[RAG] indexed chunks empty despite enabled sources — will parse files", {
-          userId: options.userId,
-          strategyId: options.strategyId,
-          enabledSourceCount: enabledSourceIds.size,
-        });
-      }
-    } catch (error) {
+    } catch {
+      // Without the user's source choices we cannot safely reparse their uploads.
       retrievalWarnings.push("indexed_chunk_read_failed");
-      console.error("[RAG] indexed chunk retrieval failed — falling back to file parsing", {
-        userId: options.userId,
-        strategyId: options.strategyId,
-        message: error instanceof Error ? error.message : "unknown error",
-      });
-      // enabledSourceIds stays undefined — parse fallback will pass all chunks
+      enabledSourceIds = new Set();
     }
   }
 
-  const parsed = parsedContextChunks.length ? null : await parseUploadedFiles(files);
-  const sourceChunks = parsedContextChunks.length
-    ? parsedContextChunks
-    : (parsed?.sourceChunks ?? [])
-      .map((chunk) => {
-        const mappedSourceId = enabledSourceTitleToId?.get(normalizeSourceName(chunk.sourceName));
-        return {
-          sourceId: mappedSourceId,
-          chunk,
-          sourceKind: inferSourceKind(chunk, sourceTypeMap, mappedSourceId),
-        };
-      })
-      .filter((item) => {
-        if (!enabledSourceIds) {
-          return true;
-        }
-        if (!item.sourceId) {
-          return true;
-        }
-        return enabledSourceIds.has(item.sourceId);
-      });
+  const fallbackFiles = parsedContextChunks.length ? [] : files.flatMap((file) => {
+    if (!enabledSourceIds) return [file];
+    if (!enabledSourceIds.size) return [];
+    const id = sourceId(file.category, new URL(file.url).pathname);
+    if (enabledSourceIds.has(id)) return [{ ...file, id }];
 
-  const truthFilteredChunks = sourceChunks.filter((item) => {
-    if (!enabledSourceIds) {
-      return true;
+    // Older sessions used filename-based IDs. Only match unambiguous enabled documents.
+    const name = normalizeSourceName(file.name);
+    const legacyId = enabledSourceTitleToId?.get(name);
+    if (!legacyId || !enabledSourceIds.has(legacyId) || !sourceTypeMap ||
+        !["pdf", "ppt", "docx"].includes(sourceTypeMap.get(legacyId) ?? "") ||
+        /-[0-9a-f]{24}$/.test(legacyId) ||
+        files.filter((other) => normalizeSourceName(other.name) === name).length !== 1) {
+      return [];
     }
-    if (!item.sourceId) {
-      return true;
-    }
-    return enabledSourceIds.has(item.sourceId);
+    return [{ ...file, id: legacyId }];
   });
+
+  const parsed = fallbackFiles.length ? await parseUploadedFiles(fallbackFiles) : null;
+  const truthFilteredChunks = parsed
+    ? parsed.sourceChunks.map((chunk) => ({
+        sourceId: chunk.sourceId,
+        chunk,
+        sourceKind: inferSourceKind(chunk, sourceTypeMap, chunk.sourceId),
+      }))
+    : parsedContextChunks;
 
   if (!truthFilteredChunks.length) {
     return {
@@ -937,7 +902,7 @@ async function getTopChunks(
       topPreviousPaperChunk: undefined,
       usedVideoContext: false,
       retrievalMeta: {
-        usedParseFallback: parsedContextChunks.length === 0,
+        usedParseFallback: Boolean(parsed),
         warnings: retrievalWarnings,
       },
       retrievedChunks: options?.debugRetrieval
@@ -960,17 +925,16 @@ async function getTopChunks(
   );
   const effectiveMaxChunks = Math.max(maxChunks, enabledSourceIds?.size ?? 0);
 
-  const baseTokens = tokenize(query);
+  const baseTokens = toUniqueTokens(tokenize(query)).slice(0, 28);
   const tokens = await expandQueryTokens(query, baseTokens, options?.expandQuery !== false);
   const conceptualQuery = isConceptualQuery(query);
 
   const scoredCandidates = truthFilteredChunks
     .map((item) => {
-      let score = scoreChunk(item.chunk.text, tokens) + sourcePriorityBoost(item.chunk.sourceType);
+      const relevance = scoreChunk(item.chunk.text, tokens);
+      if (!relevance) return { ...item, score: 0 };
+      let score = relevance + sourcePriorityBoost(item.chunk.sourceType);
       if (item.sourceKind === "youtube") {
-        if (score === 0) {
-          score = 3;
-        }
         score *= 1.35;
         if (conceptualQuery) {
           score *= 1.3;
@@ -1014,40 +978,13 @@ async function getTopChunks(
   const selectedByDiversity = enforceSourceDiversity(overlapBoost, effectiveMaxChunks);
   const selected = ensureEnabledSourceCoverage(selectedByDiversity, overlapBoost, enabledSourceIds).slice(0, effectiveMaxChunks);
 
-  const youtubeChunks = truthFilteredChunks.filter((item) => item.sourceKind === "youtube").length;
-  const pdfChunks = truthFilteredChunks.filter((item) => item.sourceKind === "pdf").length;
-  const usedSourceTypes = Array.from(new Set(selected.map((item) => item.sourceKind)));
-  if (options?.debugRetrieval) {
-    console.log("[RAG] sources used:", {
-      enabledSources: enabledSourceIds ? [...enabledSourceIds] : [],
-      totalChunks: truthFilteredChunks.length,
-      youtubeChunks,
-      pdfChunks,
-      retrievedChunks: overlapBoost.slice(0, Math.max(effectiveMaxChunks * 3, 12)).map((item) => ({
-        sourceId: item.sourceId,
-        sourceName: item.chunk.sourceName,
-        sourceType: item.sourceKind,
-        score: Number(item.score.toFixed(3)),
-      })),
-      selectedChunks: selected.map((item) => ({
-        sourceId: item.sourceId,
-        sourceName: item.chunk.sourceName,
-        sourceType: item.sourceKind,
-        score: Number(item.score.toFixed(3)),
-      })),
-      usedSourceTypes,
-      selectedYoutubeChunks: selected.filter((item) => item.sourceKind === "youtube").length,
-    });
-  }
-
-  const averageCoverage = parsed?.chapters.length
-    ? Math.round(
-        parsed.chapters.reduce((sum, chapter) => sum + chapter.materialCoveragePercent, 0) /
-          parsed.chapters.length,
-      )
+  const averageCoverage = baseTokens.length
+    ? Math.round(100 * baseTokens.filter((token) =>
+        selected.some((item) => item.chunk.text.toLowerCase().includes(token)),
+      ).length / baseTokens.length)
     : 0;
 
-  const hasQuestionBank = files.some((file) => file.name.toLowerCase().includes("question bank"));
+  const hasQuestionBank = selected.some((item) => item.chunk.sourceType === "Question Bank");
   const hasPreviousPaper = selected.some((item) => item.chunk.sourceType === "Previous Paper");
   const repeatedInMaterial = selected.filter((item) => item.chunk.sourceType === "Study Material").length >= 2;
   const coreTopic = selected.some((item) => item.chunk.sourceType === "Syllabus Derived");
@@ -1071,7 +1008,7 @@ async function getTopChunks(
     topPreviousPaperChunk: selected.find((item) => item.chunk.sourceType === "Previous Paper")?.chunk,
     usedVideoContext: selected.some((item) => item.sourceKind === "youtube"),
     retrievalMeta: {
-      usedParseFallback: parsedContextChunks.length === 0,
+      usedParseFallback: Boolean(parsed),
       warnings: retrievalWarnings,
     },
     retrievedChunks: options?.debugRetrieval
@@ -1096,7 +1033,7 @@ export async function buildTopicStudyContent(
     userId: options?.context?.userId,
     strategyId: options?.context?.strategyId,
     debugRetrieval: options?.context?.debugRetrieval,
-    expandQuery: options?.context?.expandQuery,
+    expandQuery: modelConfig.modelType === "gemini" && options?.context?.expandQuery !== false,
   });
   const confidence = toConfidence(retrieval.score);
   const estimatedTime = estimateTime(priority);
@@ -1286,7 +1223,7 @@ export async function buildLearnItemContent(
     userId: generationContext?.userId,
     strategyId: generationContext?.strategyId,
     debugRetrieval: generationContext?.debugRetrieval,
-    expandQuery: generationContext?.expandQuery,
+    expandQuery: modelConfig.modelType === "gemini" && generationContext?.expandQuery !== false,
   });
   const confidence = toConfidence(retrieval.score);
 
@@ -1382,7 +1319,7 @@ export async function buildLearnItemContentStream(
     userId: generationContext?.userId,
     strategyId: generationContext?.strategyId,
     debugRetrieval: generationContext?.debugRetrieval,
-    expandQuery: generationContext?.expandQuery,
+    expandQuery: modelConfig.modelType === "gemini" && generationContext?.expandQuery !== false,
   });
   const confidence = toConfidence(retrieval.score);
 
@@ -1487,7 +1424,7 @@ export async function answerTopicQuestion(
     userId: generationContext?.userId,
     strategyId: generationContext?.strategyId,
     debugRetrieval: generationContext?.debugRetrieval,
-    expandQuery: generationContext?.expandQuery,
+    expandQuery: modelConfig.modelType === "gemini" && generationContext?.expandQuery !== false,
   });
   const confidence = toConfidence(retrieval.score);
 
@@ -1514,7 +1451,7 @@ export async function answerTopicQuestion(
   const prompt = [
     "You are an exam tutor.",
     "The following context comes from the student's own uploaded study material.",
-    "Answer the question using ONLY this context. Do NOT say the information is not in their material \u2014 it IS their material.",
+    "Use only the retrieved context as evidence. If it is insufficient, explain which information is missing.",
     "If context comes from a video source, mention that.",
     "Never invent exam facts not supported by the context below.",
     "Keep your answer concise: 4 to 7 sentences maximum.",
@@ -1538,14 +1475,9 @@ export async function answerTopicQuestion(
       },
       0.3,
     );
-    let answerText = response.text
+    const answerText = response.text
       .replace(/^```[\s\S]*?\n/, "")
       .replace(/```$/, "")
-      .trim();
-
-    // Strip any residual "Not directly found" prefix the LLM may still emit
-    answerText = answerText
-      .replace(/^not directly found in your material[^\n]*[:.]?\s*/i, "")
       .trim();
 
     if (!answerText) {
@@ -1596,7 +1528,7 @@ export async function answerTopicQuestionStream(
     userId: generationContext?.userId,
     strategyId: generationContext?.strategyId,
     debugRetrieval: generationContext?.debugRetrieval,
-    expandQuery: generationContext?.expandQuery,
+    expandQuery: modelConfig.modelType === "gemini" && generationContext?.expandQuery !== false,
   });
   const confidence = toConfidence(retrieval.score);
 
@@ -1623,7 +1555,7 @@ export async function answerTopicQuestionStream(
   const prompt = [
     "You are an exam tutor.",
     "The following context comes from the student's own uploaded study material.",
-    "Answer the question using ONLY this context. Do NOT say the information is not in their material \u2014 it IS their material.",
+    "Use only the retrieved context as evidence. If it is insufficient, explain which information is missing.",
     "If context comes from a video source, mention that.",
     "Never invent exam facts not supported by the context below.",
     "Keep your answer concise: 4 to 7 sentences maximum.",
@@ -1654,14 +1586,9 @@ export async function answerTopicQuestionStream(
       0.3,
     );
 
-    let answerText = response.text
+    const answerText = response.text
       .replace(/^```[\s\S]*?\n/, "")
       .replace(/```$/, "")
-      .trim();
-
-    // Strip any residual "Not directly found" prefix the LLM may still emit
-    answerText = answerText
-      .replace(/^not directly found in your material[^\n]*[:.]?\s*/i, "")
       .trim();
 
     if (!answerText) {
@@ -1709,21 +1636,14 @@ export async function buildExamModeContent(
     userId: generationContext?.userId,
     strategyId: generationContext?.strategyId,
     debugRetrieval: generationContext?.debugRetrieval,
-    expandQuery: generationContext?.expandQuery,
+    expandQuery: modelConfig.modelType === "gemini" && generationContext?.expandQuery !== false,
   });
   const confidence = toConfidence(retrieval.score);
 
   if (!retrieval.chunks.length) {
     return {
-      likelyQuestions: [
-        {
-          question: `Explain ${topic} with one practical example.`,
-          expectedAnswer: "Not found in uploaded material.",
-          difficulty: "medium",
-          timeLimitMinutes: 8,
-        },
-      ],
-      readinessScore: 25,
+      likelyQuestions: [],
+      readinessScore: 0,
       confidence: "low",
       weakAreas: ["Insufficient uploaded material for this topic."],
       examTip: "Upload more topic-relevant notes and previous papers to improve readiness score.",
@@ -1770,6 +1690,7 @@ export async function buildExamModeContent(
     const likelyQuestionsRaw = Array.isArray(parsed?.likelyQuestions) ? parsed.likelyQuestions : [];
     const likelyQuestions = likelyQuestionsRaw
       .map((item) => {
+        if (!item || typeof item !== "object") return null;
         const row = item as Record<string, unknown>;
         const question = typeof row.question === "string" ? row.question.trim() : "";
         const expectedAnswer = typeof row.expectedAnswer === "string" ? row.expectedAnswer.trim() : "";
@@ -1795,6 +1716,8 @@ export async function buildExamModeContent(
       .filter((item): item is NonNullable<typeof item> => Boolean(item))
       .slice(0, 3);
 
+    if (!likelyQuestions.length) throw new Error("No complete exam questions.");
+
     const weakAreas = Array.isArray(parsed?.weakAreas)
       ? parsed.weakAreas.map((item) => String(item)).filter((item) => item.trim().length > 0).slice(0, 4)
       : [];
@@ -1804,17 +1727,7 @@ export async function buildExamModeContent(
     const finalReadiness = Math.max(0, Math.min(100, Math.round(baseReadiness + confidenceBoost)));
 
     return {
-      likelyQuestions:
-        likelyQuestions.length > 0
-          ? likelyQuestions
-          : [
-              {
-                question: `Explain ${topic} with one practical example.`,
-                expectedAnswer: "Not found in uploaded material.",
-                difficulty: "medium",
-                timeLimitMinutes: 8,
-              },
-            ],
+      likelyQuestions,
       readinessScore: finalReadiness,
       confidence,
       weakAreas: weakAreas.length ? weakAreas : ["Key areas need additional revision from uploaded material."],
@@ -1828,16 +1741,9 @@ export async function buildExamModeContent(
     };
   } catch (error) {
     return {
-      likelyQuestions: [
-        {
-          question: `Explain ${topic} with one practical example.`,
-          expectedAnswer: "Not found in uploaded material.",
-          difficulty: "medium",
-          timeLimitMinutes: 8,
-        },
-      ],
-      readinessScore: confidence === "high" ? 68 : confidence === "medium" ? 52 : 35,
-      confidence,
+      likelyQuestions: [],
+      readinessScore: 0,
+      confidence: "low",
       weakAreas: ["Unable to infer all weak areas from available context."],
       examTip: "Revise definitions, solve one timed answer, then re-attempt exam mode.",
       citations: retrieval.citations,
@@ -1864,7 +1770,7 @@ export async function buildMicroQuizContent(
     userId: generationContext?.userId,
     strategyId: generationContext?.strategyId,
     debugRetrieval: generationContext?.debugRetrieval,
-    expandQuery: generationContext?.expandQuery,
+    expandQuery: modelConfig.modelType === "gemini" && generationContext?.expandQuery !== false,
   });
   if (!retrieval.chunks.length) {
     return {
@@ -1911,6 +1817,7 @@ export async function buildMicroQuizContent(
 
     const questions = questionsRaw
       .map((row) => {
+        if (!row || typeof row !== "object") return null;
         const item = row as Record<string, unknown>;
         const question = typeof item.question === "string" ? item.question.trim() : "";
         const answer = typeof item.answer === "string" ? item.answer.trim() : "";
@@ -1926,7 +1833,7 @@ export async function buildMicroQuizContent(
         return { question, answer, explanation, difficulty };
       })
       .filter((item): item is MicroQuizQuestion => Boolean(item))
-      .slice(0, 5);
+      .slice(0, Math.max(3, Math.min(5, count)));
 
     return {
       questions,

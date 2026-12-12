@@ -71,12 +71,13 @@ function buildPrompt(input: GenerateStrategyInput): string {
     `Parser warnings: ${input.fileWarnings.join(" | ") || "None"}`,
     "Priority logic MUST consider chapter weightage (if available), syllabus emphasis, material coverage, and exam time available.",
     "Map every topic to a chapter using chapterNumber + chapterTitle.",
+    "Use whole minutes for topic durations, e.g. 20 min. Keep their total within the available study hours.",
     "The strategy should feel like revision notes: concise, exam-focused, no raw extracted text.",
     "Keep response concise and practical for maximizing marks in limited time.",
   ].join("\n");
 }
 
-function parseStrategyResult(raw: string): StrategyResult {
+function parseStrategyResult(raw: string, hoursLeft: number, modelUsed: string): StrategyResult {
   const cleaned = raw.trim().replace(/^```json\s*/i, "").replace(/```$/, "").trim();
 
   const candidate = cleaned.match(/\{[\s\S]*\}/)?.[0] ?? cleaned;
@@ -87,28 +88,9 @@ function parseStrategyResult(raw: string): StrategyResult {
     throw new Error("Model returned invalid strategy format");
   }
 
-  const partial = normalizeStrategyResult(
-    parsed as StrategyResult,
-    parsed.strategySummary?.hoursLeft ?? 0,
-    parsed.modelUsed ?? "Unknown"
-  );
-
-  return {
-    strategySummary: {
-      hoursLeft: partial.strategySummary.hoursLeft,
-      estimatedCoverage: partial.strategySummary.estimatedCoverage,
-      highImpactTopics: partial.strategySummary.highImpactTopics,
-    },
-    highPriority: partial.highPriority,
-    mediumPriority: partial.mediumPriority,
-    lowPriority: partial.lowPriority,
-    studyOrder: partial.studyOrder,
-    reasoning: partial.reasoning,
-    topics: partial.topics,
-    chapters: partial.chapters,
-    modelUsed: partial.modelUsed,
-    efficiencyScore: partial.efficiencyScore,
-  };
+  const result = normalizeStrategyResult(parsed as StrategyResult, hoursLeft, modelUsed);
+  if (!result.topics.length) throw new Error("Model returned no study topics");
+  return { ...result, modelUsed };
 }
 
 function parseNumericWeightage(weightage?: string): number {
@@ -170,7 +152,7 @@ function buildFallbackStrategy(input: GenerateStrategyInput): StrategyResult {
     mediumPriority,
     lowPriority,
     studyOrder: [...highPriority, ...mediumPriority, ...lowPriority],
-    estimatedCoverage: input.hoursLeft <= 6 ? "65%" : input.hoursLeft <= 12 ? "75%" : "85%",
+    estimatedCoverage: "Not estimated",
   };
 
   return normalizeStrategyResult(fallbackV1, input.hoursLeft, "fallback-planner");
@@ -213,15 +195,9 @@ export async function generateStrategy(
     },
   });
   try {
-    const parsed = parseStrategyResult(routed.text);
-    return {
-      ...parsed,
-      modelUsed: routed.meta.modelUsed,
-    };
-  } catch (parseError) {
-    console.warn("[ai-client] strategy JSON parse failed, attempting repair", {
-      message: parseError instanceof Error ? parseError.message : "unknown",
-    });
+    return parseStrategyResult(routed.text, input.hoursLeft, routed.meta.modelUsed);
+  } catch {
+    console.warn("[ai-client] Invalid strategy response. Attempting repair.");
   }
 
   try {
@@ -236,16 +212,8 @@ export async function generateStrategy(
       },
     });
 
-    const repairedParsed = parseStrategyResult(repaired.text);
-    return {
-      ...repairedParsed,
-      modelUsed: repaired.meta.modelUsed,
-    };
-  } catch (repairError) {
-    console.warn("[ai-client] strategy repair failed, using fallback strategy", {
-      message: repairError instanceof Error ? repairError.message : "unknown",
-    });
+    return parseStrategyResult(repaired.text, input.hoursLeft, repaired.meta.modelUsed);
+  } catch {
+    return buildFallbackStrategy(input);
   }
-
-  return buildFallbackStrategy(input);
 }

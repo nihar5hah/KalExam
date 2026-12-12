@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+
+import type { StrategyResult } from "@/lib/ai/types";
 
 export type StrategyJobStage =
   | "queued"
@@ -17,154 +19,94 @@ export type StrategyJob = {
   stage: StrategyJobStage;
   progress: number;
   error?: string;
-  strategy?: unknown;
+  strategy?: StrategyResult;
   updatedAt: number;
-};
-
-export type UseStrategyJobReturn = {
-  job: StrategyJob | null;
-  isPolling: boolean;
-  error: string | null;
-  retry: () => Promise<void>;
 };
 
 type UseStrategyJobParams = {
   jobId: string | null;
   getIdToken: () => Promise<string>;
-  onComplete?: (strategy: unknown) => void;
-  onFailed?: (error: string) => void;
+  onComplete: (strategy: StrategyResult) => void;
+  onFailed?: (error: string, terminal: boolean) => void;
 };
 
-export function useStrategyJob({
-  jobId,
-  getIdToken,
-  onComplete,
-  onFailed,
-}: UseStrategyJobParams): UseStrategyJobReturn {
+export function useStrategyJob({ jobId, ...callbacks }: UseStrategyJobParams): StrategyJob | null {
   const [job, setJob] = useState<StrategyJob | null>(null);
-  const [isPolling, setIsPolling] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const getIdTokenRef = useRef(getIdToken);
-  const onCompleteRef = useRef(onComplete);
-  const onFailedRef = useRef(onFailed);
+  const handlers = useRef(callbacks);
 
   useEffect(() => {
-    getIdTokenRef.current = getIdToken;
-    onCompleteRef.current = onComplete;
-    onFailedRef.current = onFailed;
-  }, [getIdToken, onComplete, onFailed]);
+    handlers.current = callbacks;
+  });
 
-  const stopPolling = useCallback(() => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
+  useEffect(() => {
+    setJob(null);
+    if (!jobId) return;
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    const endpoint = `/api/generate-strategy/jobs?id=${encodeURIComponent(jobId)}`;
+    let timer: ReturnType<typeof setTimeout>;
+    let failures = 0;
+
+    function stop() {
+      controller.abort();
+      clearTimeout(timer);
+      clearTimeout(deadline);
     }
-    setIsPolling(false);
-  }, []);
 
-  const startPolling = useCallback(async () => {
-    if (!jobId) {
-      return;
+    function fail(message: string, terminal = false) {
+      stop();
+      handlers.current.onFailed?.(message, terminal);
     }
-    stopPolling();
-    setError(null);
-    setIsPolling(true);
 
-    let lastMovementAt = Date.now();
-    let previousStage: StrategyJobStage | null = null;
-    let previousProgress = -1;
-    let previousUpdatedAt = -1;
-    let attempts = 0;
+    // The run route can take 420 seconds. Keep the same job available for retry.
+    const deadline = setTimeout(() => fail("This is taking longer than expected. Check the session again."), 450_000);
 
-    const poll = async () => {
-      attempts += 1;
-      if (attempts > 180) {
-        stopPolling();
-        setError("Session generation timed out. Please try again.");
+    async function poll() {
+      let current: StrategyJob;
+      try {
+        const token = await handlers.current.getIdToken();
+        if (signal.aborted) return;
+        const response = await fetch(endpoint, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+          signal,
+        });
+        if (signal.aborted) return;
+        if (response.status === 404) return fail("This session has expired. Start a new one.", true);
+        if (!response.ok) throw new Error();
+        current = (await response.json()).job;
+        if (current?.id !== jobId) throw new Error();
+      } catch {
+        if (signal.aborted) return;
+        if (++failures >= 5) return fail("Could not check the session. Check your connection and retry.");
+        timer = setTimeout(poll, 1_200 * failures);
         return;
       }
 
-      try {
-        const token = await getIdTokenRef.current();
-        const response = await fetch(`/api/generate-strategy/jobs?id=${encodeURIComponent(jobId)}`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-          cache: "no-store",
-        });
-
-        if (!response.ok) {
-          throw new Error("Unable to fetch session job status");
-        }
-
-        const data = (await response.json()) as { job: StrategyJob };
-        const currentJob = data.job;
-
-        if (
-          currentJob.stage !== previousStage ||
-          currentJob.progress !== previousProgress ||
-          currentJob.updatedAt !== previousUpdatedAt
-        ) {
-          lastMovementAt = Date.now();
-          previousStage = currentJob.stage;
-          previousProgress = currentJob.progress;
-          previousUpdatedAt = currentJob.updatedAt;
-        }
-
-        if (Date.now() - lastMovementAt > 390_000) {
-          stopPolling();
-          setError("Session generation stalled. Please retry.");
-          return;
-        }
-
-        setJob(currentJob);
-
-        if (currentJob.status === "failed" || currentJob.stage === "failed") {
-          stopPolling();
-          const err = currentJob.error || "Session generation job failed.";
-          setError(err);
-          onFailedRef.current?.(err);
-          return;
-        }
-
-        if (currentJob.status === "complete" || currentJob.stage === "complete") {
-          stopPolling();
-          if (!currentJob.strategy) {
-            setError("Session job completed without content payload.");
-            return;
-          }
-          onCompleteRef.current?.(currentJob.strategy);
-          return;
-        }
-      } catch (err) {
-        // Continue polling on transient errors
-        console.error("[useStrategyJob] poll error:", err);
+      if (signal.aborted) return;
+      failures = 0;
+      setJob(current);
+      if (current.status === "failed" || current.stage === "failed") {
+        return fail(current.error || "Could not create your study plan.", true);
       }
-    };
+      if (current.status === "complete" || current.stage === "complete") {
+        if (!Array.isArray(current.strategy?.chapters) || !current.strategy.chapters.length ||
+            !Array.isArray(current.strategy.topics) || !current.strategy.topics.length) {
+          return fail("No study plan was returned. Try generating again.", true);
+        }
+        stop();
+        handlers.current.onComplete(current.strategy);
+        return;
+      }
 
-    // Initial poll
-    await poll();
-
-    // Set up interval
-    intervalRef.current = setInterval(() => {
-      void poll();
-    }, 1200);
-  }, [jobId, stopPolling]);
-
-  const retry = useCallback(async () => {
-    stopPolling();
-    setJob(null);
-    setError(null);
-    await startPolling();
-  }, [startPolling, stopPolling]);
-
-  useEffect(() => {
-    if (jobId) {
-      void startPolling();
+      // Wait for each response. A slow poll must never overwrite a newer result.
+      timer = setTimeout(poll, 1_200);
     }
-    return () => stopPolling();
-  }, [jobId, startPolling, stopPolling]);
 
-  return { job, isPolling, error, retry };
+    void poll();
+    return stop;
+  }, [jobId]);
+
+  return job?.id === jobId ? job : null;
 }

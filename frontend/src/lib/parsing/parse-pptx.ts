@@ -1,4 +1,7 @@
+import { Readable } from "node:stream";
 import JSZip from "jszip";
+
+import { readLimited } from "@/lib/server/public-https";
 
 function decodeXmlEntities(input: string): string {
   return input
@@ -12,23 +15,20 @@ function decodeXmlEntities(input: string): string {
 export async function parsePptx(buffer: Buffer): Promise<string> {
   const zip = await JSZip.loadAsync(buffer);
   const slideFiles = Object.keys(zip.files)
-    .filter((name) => name.startsWith("ppt/slides/slide") && name.endsWith(".xml"))
+    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
-  const slidesText = await Promise.all(
-    slideFiles.map(async (slideName) => {
-      const xml = await zip.file(slideName)?.async("text");
-      if (!xml) {
-        return "";
-      }
-
-      const textParts = Array.from(xml.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)).map((match) =>
-        decodeXmlEntities(match[1]).trim()
-      );
-
-      return textParts.filter(Boolean).join(" ");
-    })
-  );
-
+  const slidesText: string[] = [];
+  let remainingBytes = 64 * 1024 * 1024;
+  for (const name of slideFiles) {
+    const slide = zip.file(name);
+    if (!slide) continue;
+    const stream = new Readable().wrap(slide.nodeStream());
+    const data = await readLimited(new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>), remainingBytes);
+    remainingBytes -= data.byteLength;
+    const textParts = Array.from(data.toString("utf8").matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/g))
+      .map((match) => decodeXmlEntities(match[1]).trim());
+    slidesText.push(textParts.filter(Boolean).join(" "));
+  }
   return slidesText.filter(Boolean).join("\n");
 }

@@ -74,7 +74,7 @@ export async function createStrategyJobDoc(input: {
     retryCount: 0,
     maxRetries: 2,
     clientJobId: input.clientJobId ?? null,
-    request: input.request ?? null,
+    request: input.request ? JSON.parse(JSON.stringify(input.request)) : null,
     createdAt: now,
     updatedAt: now,
   });
@@ -134,7 +134,8 @@ export async function completeStrategyJob(
     status: "complete",
     stage: "complete",
     progress: 100,
-    strategy,
+    // Omit optional undefined fields at the same JSON boundary used by the client.
+    strategy: JSON.parse(JSON.stringify(strategy)),
     completedAt: now,
     updatedAt: now,
     error: FieldValue.delete(),
@@ -199,28 +200,34 @@ export async function markJobFailed(
   });
 }
 
-export async function resetJobForRetry(userId: string, jobId: string): Promise<void> {
-  const job = await getStrategyJobDoc(userId, jobId);
-  if (!job) {
-    return;
-  }
+export async function resetJobForRetry(stale: StrategyJobDoc): Promise<"skip" | "retry" | "failed"> {
+  const ref = jobDocRef(stale.userId, stale.jobId);
+  return getAdminFirestore().runTransaction(async (transaction) => {
+    const job = (await transaction.get(ref)).data() as StrategyJobDoc | undefined;
+    // A browser or another worker may have resumed the job since the stale query.
+    if (!job || job.status !== "running" || !job.updatedAt.isEqual(stale.updatedAt)
+      || (job.leaseExpiresAt?.toMillis() ?? 0) > Date.now()) return "skip";
 
-  if (job.retryCount >= job.maxRetries) {
-    return;
-  }
+    const now = FieldValue.serverTimestamp();
+    if (job.retryCount >= job.maxRetries || job.request?.modelType === "custom") {
+      const custom = job.request?.modelType === "custom";
+      transaction.update(ref, {
+        status: "failed", stage: "failed", progress: 100,
+        error: custom ? "Re-enter your custom model details to restart this plan." : "Generation timed out. Try again.",
+        errorCode: custom ? "redacted_custom_model_key" : "stale_timeout",
+        failedAt: now, updatedAt: now, leaseExpiresAt: FieldValue.delete(),
+      });
+      return "failed";
+    }
 
-  const ref = jobDocRef(userId, jobId);
-
-  await ref.update({
-    status: "running",
-    stage: "queued",
-    progress: 35,
-    retryCount: job.retryCount + 1,
-    updatedAt: FieldValue.serverTimestamp(),
-    error: FieldValue.delete(),
-    errorCode: FieldValue.delete(),
-    failedAt: FieldValue.delete(),
-    leaseExpiresAt: FieldValue.delete(),
+    transaction.update(ref, {
+      stage: "queued",
+      progress: 35,
+      retryCount: job.retryCount + 1,
+      updatedAt: now,
+      leaseExpiresAt: FieldValue.delete(),
+    });
+    return "retry";
   });
 }
 

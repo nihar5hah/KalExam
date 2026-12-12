@@ -1,95 +1,114 @@
 "use client";
 
-import { AnimatePresence, motion } from "framer-motion";
-import { FileText, Trash2 } from "lucide-react";
+import { FileText, Upload, X } from "lucide-react";
+import { useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { MAX_FILE_BYTES, MAX_FILES_PER_CATEGORY } from "@/lib/server/strategy-request-validation";
+import { cn } from "@/lib/utils";
 
 type FileUploadGroupProps = {
   title: string;
   helperText: string;
   files: File[];
-  required?: boolean;
-  onFilesAdd: (files: File[]) => void;
-  onFileRemove: (index: number) => void;
+  onChange: (files: File[]) => void;
 };
 
-export function FileUploadGroup({
-  title,
-  helperText,
-  files,
-  required,
-  onFilesAdd,
-  onFileRemove,
-}: FileUploadGroupProps) {
-  const inputId = `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-input`;
+export function FileUploadGroup({ title, helperText, files, onChange }: FileUploadGroupProps): React.JSX.Element {
+  const inputId = useId();
+  const [dragging, setDragging] = useState(false);
+  const [warning, setWarning] = useState("");
+
+  function addFiles(selected: FileList | null) {
+    if (!selected?.length) return;
+    const next = [...files];
+    const rejected = new Set<string>();
+    for (const file of Array.from(selected)) {
+      if (!/\.(pdf|docx|pptx?)$/i.test(file.name)) {
+        rejected.add("Use PDF, DOCX, PPT or PPTX files.");
+      } else if (!file.size) {
+        rejected.add("Empty files were skipped.");
+      } else if (file.size > MAX_FILE_BYTES) {
+        rejected.add(`Each file must be at most ${MAX_FILE_BYTES / 1024 ** 2} MB.`);
+      } else if (next.some((existing) => existing.name.toLowerCase() === file.name.toLowerCase())) {
+        rejected.add("Duplicate names were skipped. Rename files with different content.");
+      } else if (next.length >= MAX_FILES_PER_CATEGORY) {
+        rejected.add(`You can add up to ${MAX_FILES_PER_CATEGORY} files here.`);
+      } else {
+        next.push(file);
+      }
+    }
+    setWarning([...rejected].join(" "));
+    onChange(next);
+  }
 
   return (
-    <div className="space-y-3">
-      <div className="space-y-1">
-        <label className="text-sm text-neutral-300 font-medium">
-          {title} {required ? <span className="text-red-300">*</span> : null}
-        </label>
-        <p className="text-xs text-neutral-500">{helperText}</p>
-      </div>
-
+    <div className="space-y-2.5">
       <input
         id={inputId}
         type="file"
         multiple
-        accept=".pdf,.docx,.ppt,.pptx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        aria-label={title}
+        aria-describedby={`${inputId}-hint`}
+        accept=".pdf,.docx,.ppt,.pptx"
         onChange={(event) => {
-          const selected = Array.from(event.target.files ?? []);
-          if (selected.length) {
-            onFilesAdd(selected);
-          }
+          addFiles(event.currentTarget.files);
           event.currentTarget.value = "";
         }}
-        className="sr-only"
+        className="peer sr-only"
       />
-
       <label
         htmlFor={inputId}
-        className="flex w-full cursor-pointer items-center justify-center rounded-2xl border border-dashed border-white/20 bg-black/30 px-4 py-5 text-sm text-neutral-200 transition hover:border-white/40 hover:bg-black/40"
+        onDragOver={(event) => {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragging(false);
+          addFiles(event.dataTransfer.files);
+        }}
+        className={cn(
+          "flex cursor-pointer items-center gap-3 rounded-xl border border-dashed px-4 py-5 transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-orange-400 [&>*]:pointer-events-none",
+          dragging ? "border-orange-400 bg-orange-400/10" : "border-white/20 bg-black/20 hover:border-orange-400/60 hover:bg-orange-400/5",
+        )}
       >
-        Tap to select files
+        <Upload className="size-5 shrink-0 text-orange-400" aria-hidden />
+        <span className="text-sm">
+          <span className="font-medium text-orange-300">{files.length ? "Add more files" : "Choose files"}</span>
+          <span className="hidden text-neutral-300 sm:inline"> or drop them here</span>
+          <span className="mt-1 block text-xs text-neutral-400" id={`${inputId}-hint`}>{helperText}</span>
+        </span>
       </label>
-
-      <AnimatePresence initial={false}>
-        {files.length ? (
-          <motion.ul
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            className="space-y-2"
-          >
-            {files.map((file, index) => (
-              <motion.li
-                key={`${file.name}-${file.size}-${index}`}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, x: -12 }}
-                transition={{ duration: 0.2 }}
-                className="flex items-center justify-between rounded-xl border border-white/10 bg-black/25 px-3 py-2"
+      {warning && <p role="alert" className="text-sm text-amber-200">{warning}</p>}
+      {files.length > 0 && (
+        <ul className="divide-y divide-white/10" aria-label={title}>
+          {files.map((file) => (
+            <li key={file.name} className="flex min-w-0 items-center gap-2 py-1 text-sm">
+              <FileText className="size-4 shrink-0 text-neutral-400" aria-hidden />
+              <span title={file.name} className="min-w-0 flex-1 truncate">{file.name}</span>
+              <span className="shrink-0 text-xs tabular-nums text-neutral-400">
+                {file.size < 1024 ** 2 ? `${Math.ceil(file.size / 1024)} KB` : `${(file.size / 1024 ** 2).toFixed(1)} MB`}
+              </span>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-label={`Remove ${file.name}`}
+                onClick={() => {
+                  setWarning("");
+                  onChange(files.filter((item) => item !== file));
+                }}
+                className="text-neutral-400 hover:text-red-300"
               >
-                <div className="flex items-center gap-2 min-w-0">
-                  <FileText className="w-4 h-4 text-neutral-400 shrink-0" />
-                  <span className="text-xs text-neutral-200 truncate">{file.name}</span>
-                </div>
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant="ghost"
-                  onClick={() => onFileRemove(index)}
-                  className="text-neutral-400 hover:text-red-300"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </Button>
-              </motion.li>
-            ))}
-          </motion.ul>
-        ) : null}
-      </AnimatePresence>
+                <X />
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

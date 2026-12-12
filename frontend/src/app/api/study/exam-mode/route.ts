@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 
-import { UploadedFile } from "@/lib/ai/types";
+import type { UploadedFile } from "@/lib/ai/types";
 import { resolveModelConfig } from "@/lib/ai/modelRouter";
+import { validateStudyContext } from "@/lib/server/strategy-request-validation";
 import { RequestAuthError, getAuthenticatedUid } from "@/lib/server/auth";
 import { buildExamModeContent } from "@/lib/study/rag";
 
@@ -40,8 +41,9 @@ export async function POST(request: Request) {
     }
 
     const files = body.files ?? [];
-    if (!files.length) {
-      return NextResponse.json({ error: "Missing uploaded files context" }, { status: 400 });
+    const contextError = validateStudyContext(files, authenticatedUid, body.strategyId);
+    if (contextError) {
+      return NextResponse.json({ error: contextError }, { status: 400 });
     }
 
     const modelConfig = resolveModelConfig(body);
@@ -61,7 +63,6 @@ export async function POST(request: Request) {
     if (error instanceof RequestAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
-    console.error("[api/study/exam-mode] Unhandled error:", error);
     return NextResponse.json({ error: "Invalid request" }, { status: 400 });
   }
 }

@@ -37,10 +37,11 @@ export async function generateWithGeminiModelWithOptions(
   const thinkingLevel = toThinkingLevel(options?.thinkingLevel);
 
   const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(120_000),
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
         ...(thinkingLevel
@@ -57,8 +58,7 @@ export async function generateWithGeminiModelWithOptions(
   );
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw createGeminiError("request_failed", `Gemini request failed: ${response.status} ${errorText}`);
+    throw createGeminiError("request_failed", `Gemini request failed: ${response.status}`);
   }
 
   const data = (await response.json()) as {
@@ -114,10 +114,11 @@ export async function generateWithGeminiModelStreamWithOptions(
   const thinkingLevel = toThinkingLevel(options?.thinkingLevel);
 
   const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?alt=sse&key=${apiKey}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?alt=sse`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(120_000),
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
         ...(thinkingLevel
@@ -134,8 +135,7 @@ export async function generateWithGeminiModelStreamWithOptions(
   );
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw createGeminiError("request_failed", `Gemini request failed: ${response.status} ${errorText}`);
+    throw createGeminiError("request_failed", `Gemini request failed: ${response.status}`);
   }
 
   if (!response.body) {
@@ -149,11 +149,7 @@ export async function generateWithGeminiModelStreamWithOptions(
 
   while (true) {
     const { value, done } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    buffer += decoder.decode(value, { stream: true });
+    buffer += done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
     buffer = lines.pop() ?? "";
 
@@ -181,6 +177,7 @@ export async function generateWithGeminiModelStreamWithOptions(
         continue;
       }
     }
+    if (done) break;
   }
 
   if (!combined.trim()) {

@@ -1,11 +1,17 @@
 import { NextResponse } from "next/server";
 
-import { UploadedFile } from "@/lib/ai/types";
+import type { UploadedFile } from "@/lib/ai/types";
 import { splitIntoChunks } from "@/lib/parsing/chunker";
-import { parseUploadedFiles } from "@/lib/parsing";
+import { parseUploadedFiles, sourceId } from "@/lib/parsing";
 import { ingestUrlContent } from "@/lib/parsing/url";
 import { ingestYouTubeTranscript } from "@/lib/parsing/youtube";
 import { RequestAuthError, getAuthenticatedUid } from "@/lib/server/auth";
+import {
+  extractYouTubeVideoId,
+  MAX_LINKS,
+  MAX_TEXT_INPUT_LENGTH,
+  validateUploadedFiles,
+} from "@/lib/server/strategy-request-validation";
 
 type SourceIndexRequest = {
   files?: UploadedFile[];
@@ -32,19 +38,6 @@ type IndexedSource = {
   errorMessage?: string;
 };
 
-type SourceIndexLifecycle =
-  | "idle"
-  | "preparing"
-  | "parsing"
-  | "fetching-transcript"
-  | "fetching-metadata"
-  | "ai-reconstruction"
-  | "chunking"
-  | "indexing"
-  | "saving"
-  | "completed"
-  | "failed";
-
 type IndexedChunk = {
   sourceId: string;
   text: string;
@@ -53,14 +46,6 @@ type IndexedChunk = {
   sourceYear?: string;
   section: string;
 };
-
-function sourceIdFromLabel(label: string): string {
-  return label
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 80);
-}
 
 function inferSourceType(file: UploadedFile): IndexedSource["type"] {
   const extension = file.extension.toLowerCase().replace(".", "");
@@ -72,142 +57,60 @@ function inferSourceType(file: UploadedFile): IndexedSource["type"] {
 function toFriendlySourceError(raw: string): string {
   const value = raw.toLowerCase();
   if (value.includes("transcript") && (value.includes("unavailable") || value.includes("disabled"))) {
-    return "Video has no captions — generating AI study version…";
+    return "No transcript available. Try a video with captions.";
   }
   if (value.includes("youtube") && value.includes("invalid")) {
     return "This YouTube link looks invalid. Please check the URL and retry.";
   }
   if (value.includes("timeout") || value.includes("aborted")) {
-    return "Analyzing video structure took too long. Please retry in a moment.";
+    return "This source took too long to process. Please retry in a moment.";
   }
   return "Could not process this source right now. Please retry.";
 }
 
-function logLifecycle(state: SourceIndexLifecycle, context?: Record<string, unknown>) {
-  console.info(`[source-index] ${state}`, context ?? {});
-}
-
-function logStage(stage: "START_INDEX" | "PARSE_COMPLETE" | "CHUNK_COMPLETE" | "FIRESTORE_WRITE_START" | "FIRESTORE_WRITE_DONE", context?: Record<string, unknown>) {
-  console.info(`[source-index] ${stage}`, context ?? {});
-}
-
-function formatIndexError(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return "Unable to index sources";
-}
-
-function isValidUploadedFileUrl(rawUrl: string, uid: string): boolean {
-  try {
-    const url = new URL(rawUrl);
-    if (url.protocol !== "https:" || url.hostname !== "firebasestorage.googleapis.com") {
-      return false;
-    }
-
-    const objectPath = decodeURIComponent(url.pathname.split("/o/")[1]?.split("/")[0] ?? "");
-    return objectPath.startsWith(`users/${uid}/`);
-  } catch {
-    return false;
-  }
-}
-
-function isValidHttpsUrl(rawUrl: string): boolean {
-  try {
-    const url = new URL(rawUrl);
-    if (url.protocol !== "https:") {
-      return false;
-    }
-
-    const hostname = url.hostname.toLowerCase();
-    if (
-      hostname === "localhost" ||
-      hostname === "127.0.0.1" ||
-      hostname === "::1" ||
-      hostname.endsWith(".local") ||
-      /^10\./.test(hostname) ||
-      /^192\.168\./.test(hostname) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname) ||
-      /^169\.254\./.test(hostname)
-    ) {
-      return false;
-    }
-
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isValidYouTubeUrl(rawUrl: string): boolean {
-  if (!isValidHttpsUrl(rawUrl)) {
-    return false;
-  }
-
-  const hostname = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, "");
-  return hostname === "youtube.com" || hostname === "m.youtube.com" || hostname === "youtu.be";
-}
-
 function validateSourceIndexRequest(body: SourceIndexRequest, uid: string): string | null {
-  for (const file of body.files ?? []) {
-    if (!isValidUploadedFileUrl(file.url, uid)) {
-      return `${file.name || "Uploaded file"} is not a valid file for this account.`;
+  if (!body || typeof body !== "object") return "Invalid source request.";
+  const filesError = validateUploadedFiles(body.files ?? [], uid);
+  if (filesError) return filesError;
+  if (body.syllabusTextInput !== undefined && (typeof body.syllabusTextInput !== "string" ||
+      body.syllabusTextInput.length > MAX_TEXT_INPUT_LENGTH)) {
+    return "Check the length of your notes and try again.";
+  }
+  for (const links of [body.youtubeUrls ?? [], body.websiteUrls ?? []]) {
+    if (!Array.isArray(links) || links.length > MAX_LINKS || links.some((url) => typeof url !== "string")) {
+      return `Provide up to ${MAX_LINKS} links of each kind.`;
     }
   }
-
-  for (const youtubeUrl of body.youtubeUrls ?? []) {
-    if (!isValidYouTubeUrl(youtubeUrl)) {
-      return "Invalid YouTube URL.";
-    }
+  if (body.youtubeUrls?.some((url) => !extractYouTubeVideoId(url))) return "Invalid YouTube URL.";
+  if (body.websiteUrls?.some((url) => !URL.canParse(url) || new URL(url).protocol !== "https:")) {
+    return "Only public HTTPS website URLs can be indexed.";
   }
-
-  for (const websiteUrl of body.websiteUrls ?? []) {
-    if (!isValidHttpsUrl(websiteUrl)) {
-      return "Only public HTTPS website URLs can be indexed.";
-    }
-  }
-
   return null;
 }
 
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
-  logLifecycle("idle");
   try {
     const authenticatedUid = await getAuthenticatedUid(request);
-    logStage("START_INDEX");
-    logLifecycle("preparing");
     const body = (await request.json()) as SourceIndexRequest;
     const validationError = validateSourceIndexRequest(body, authenticatedUid);
     if (validationError) {
       return NextResponse.json({ error: validationError }, { status: 400 });
     }
 
-    const files = body.files ?? [];
-    const youtubeUrls = body.youtubeUrls ?? [];
-    const websiteUrls = body.websiteUrls ?? [];
-
-    logLifecycle("parsing", { fileCount: files.length, youtubeCount: youtubeUrls.length, websiteCount: websiteUrls.length });
+    const files = (body.files ?? []).map((file) => ({
+      ...file,
+      id: sourceId(file.category, new URL(file.url).pathname),
+    }));
+    const youtubeUrls = new Set(body.youtubeUrls);
+    const websiteUrls = new Set(body.websiteUrls);
     const parsed = await parseUploadedFiles(files);
-    logStage("PARSE_COMPLETE", { parsedChunkCount: parsed.sourceChunks.length, warningCount: parsed.warnings.length });
-
-    if (files.length > 0 && parsed.sourceChunks.length === 0) {
-      const warningSummary = parsed.warnings.length
-        ? ` Warnings: ${parsed.warnings.join(" | ")}`
-        : "";
-      throw new Error(`Parser produced zero chunks for uploaded files.${warningSummary}`);
-    }
-
-    logLifecycle("chunking");
     const sourceMap = new Map<string, IndexedSource>();
-    const fileSourceIdByName = new Map<string, string>();
     const chunks: IndexedChunk[] = [];
 
     for (const file of files) {
-      const id = sourceIdFromLabel(`${file.category}:${file.name}`);
-      fileSourceIdByName.set(file.name.trim().toLowerCase(), id);
+      const id = file.id;
       sourceMap.set(id, {
         id,
         type: inferSourceType(file),
@@ -219,52 +122,29 @@ export async function POST(request: Request) {
       });
     }
 
-    parsed.sourceChunks.forEach((chunk) => {
-      const normalizedSourceName = chunk.sourceName.trim().toLowerCase();
-      const matchedId = fileSourceIdByName.get(normalizedSourceName);
-      const id = matchedId ?? sourceIdFromLabel(`chunk:${chunk.sourceType}:${chunk.sourceName}`);
-      if (!matchedId) {
-        console.warn("[source-index] file source id lookup miss", {
-          sourceName: chunk.sourceName,
-          normalizedSourceName,
-          fallbackId: id,
-        });
-      }
-      if (!sourceMap.has(id)) {
-        sourceMap.set(id, {
-          id,
-          type: "text",
-          title: chunk.sourceName,
-          status: "indexed",
-          enabled: true,
-          chunkCount: 0,
-        });
-      }
-
-      chunks.push({
-        sourceId: id,
-        text: chunk.text,
-        sourceType: chunk.sourceType,
-        sourceName: chunk.sourceName,
-        sourceYear: chunk.sourceYear,
-        section: chunk.section,
-      });
-
-      const existing = sourceMap.get(id);
-      if (existing) {
-        existing.chunkCount += 1;
-        sourceMap.set(id, existing);
-      }
-    });
+    for (const chunk of parsed.sourceChunks) {
+      const source = chunk.sourceId && sourceMap.get(chunk.sourceId);
+      if (!source) continue;
+      chunks.push({ ...chunk, sourceId: source.id });
+      source.chunkCount++;
+    }
+    for (const source of sourceMap.values()) {
+      if (source.chunkCount) continue;
+      source.status = "error";
+      source.enabled = false;
+      source.errorMessage = "No text could be extracted. Try a file with selectable text.";
+    }
 
     const syllabusText = body.syllabusTextInput?.trim() ?? "";
     if (syllabusText) {
-      const textSourceId = sourceIdFromLabel("text:manual-syllabus");
+      const isNote = !files.length;
+      const textSourceId = isNote ? sourceId("text", syllabusText) : "text-manual-syllabus";
+      const title = isNote ? syllabusText.split("\n", 1)[0].slice(0, 80) : "Manual Syllabus Text";
       const textChunks = splitIntoChunks(syllabusText);
       sourceMap.set(textSourceId, {
         id: textSourceId,
         type: "text",
-        title: "Manual Syllabus Text",
+        title,
         status: "indexed",
         enabled: true,
         chunkCount: textChunks.length,
@@ -274,25 +154,22 @@ export async function POST(request: Request) {
         chunks.push({
           sourceId: textSourceId,
           text,
-          sourceType: "Syllabus Derived",
-          sourceName: "Manual Syllabus Text",
+          sourceType: isNote ? "Study Material" : "Syllabus Derived",
+          sourceName: title,
           section: `Text Chunk ${index + 1}`,
         });
       });
     }
 
-    logStage("CHUNK_COMPLETE", { chunkCount: chunks.length, sourceCount: sourceMap.size });
-    logLifecycle("indexing");
+    const indexedVideos = new Set<string>();
     for (const youtubeUrl of youtubeUrls) {
-      const id = sourceIdFromLabel(`youtube:${youtubeUrl}`);
+      const videoId = extractYouTubeVideoId(youtubeUrl);
+      if (!videoId || indexedVideos.has(videoId)) continue;
+      indexedVideos.add(videoId);
+      let id = `youtube-${videoId}`;
       try {
-        logStage("FIRESTORE_WRITE_START", { kind: "youtube", url: youtubeUrl });
-        logLifecycle("fetching-transcript", { kind: "youtube", url: youtubeUrl });
         const result = await ingestYouTubeTranscript(youtubeUrl);
-        logLifecycle("fetching-metadata", { kind: "youtube", url: youtubeUrl });
-        if (result.transcriptSource === "ai-reconstructed") {
-          logLifecycle("ai-reconstruction", { kind: "youtube", url: youtubeUrl });
-        }
+        id = sourceId("youtube", JSON.stringify([videoId, result.chunks]));
         sourceMap.set(id, {
           id,
           type: "youtube",
@@ -308,17 +185,7 @@ export async function POST(request: Request) {
           chunkCount: result.chunks.length,
         });
 
-        result.chunks.forEach((chunk) => {
-          chunks.push({
-            sourceId: id,
-            text: chunk.text,
-            sourceType: chunk.sourceType,
-            sourceName: chunk.sourceName,
-            sourceYear: chunk.sourceYear,
-            section: chunk.section,
-          });
-        });
-        logStage("FIRESTORE_WRITE_DONE", { kind: "youtube", url: youtubeUrl, chunks: result.chunks.length });
+        for (const chunk of result.chunks) chunks.push({ ...chunk, sourceId: id });
       } catch (error) {
         const message = error instanceof Error ? error.message : "Transcript unavailable";
         sourceMap.set(id, {
@@ -335,10 +202,10 @@ export async function POST(request: Request) {
     }
 
     for (const websiteUrl of websiteUrls) {
-      const id = sourceIdFromLabel(`url:${websiteUrl}`);
+      let id = sourceId("url", websiteUrl);
       try {
-        logStage("FIRESTORE_WRITE_START", { kind: "url", url: websiteUrl });
         const result = await ingestUrlContent(websiteUrl);
+        id = sourceId("url", JSON.stringify([websiteUrl, result.chunks]));
         sourceMap.set(id, {
           id,
           type: "url",
@@ -349,17 +216,7 @@ export async function POST(request: Request) {
           chunkCount: result.chunks.length,
         });
 
-        result.chunks.forEach((chunk) => {
-          chunks.push({
-            sourceId: id,
-            text: chunk.text,
-            sourceType: chunk.sourceType,
-            sourceName: chunk.sourceName,
-            sourceYear: chunk.sourceYear,
-            section: chunk.section,
-          });
-        });
-        logStage("FIRESTORE_WRITE_DONE", { kind: "url", url: websiteUrl, chunks: result.chunks.length });
+        for (const chunk of result.chunks) chunks.push({ ...chunk, sourceId: id });
       } catch (error) {
         const message = error instanceof Error ? error.message : "URL extraction failed";
         sourceMap.set(id, {
@@ -375,15 +232,11 @@ export async function POST(request: Request) {
       }
     }
 
-    if (chunks.length === 0) {
-      const warningSummary = parsed.warnings.length
-        ? ` Warnings: ${parsed.warnings.join(" | ")}`
-        : "";
-      throw new Error(`Parser produced zero chunks.${warningSummary}`);
+    if (!chunks.length) {
+      const detail = parsed.warnings[0] ?? sourceMap.values().next().value?.errorMessage ?? "Add a readable source.";
+      return NextResponse.json({ error: "Unable to index sources", detail }, { status: 400 });
     }
 
-    logLifecycle("saving", { sourceCount: sourceMap.size, chunkCount: chunks.length });
-    logLifecycle("completed");
     return NextResponse.json({
       sources: Array.from(sourceMap.values()),
       chunks,
@@ -394,8 +247,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
 
-    const detail = formatIndexError(error);
-    logLifecycle("failed", { error: detail });
-    return NextResponse.json({ error: "Unable to index sources", detail }, { status: 400 });
+    return NextResponse.json({ error: "Unable to index sources" }, { status: 400 });
   }
 }

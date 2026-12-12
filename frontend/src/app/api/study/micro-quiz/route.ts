@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 
-import { UploadedFile } from "@/lib/ai/types";
+import type { UploadedFile } from "@/lib/ai/types";
 import { resolveModelConfig } from "@/lib/ai/modelRouter";
+import { validateStudyContext } from "@/lib/server/strategy-request-validation";
 import { RequestAuthError, getAuthenticatedUid } from "@/lib/server/auth";
 import { buildMicroQuizContent } from "@/lib/study/rag";
 
@@ -40,11 +41,15 @@ export async function POST(request: Request) {
     }
 
     const files = body.files ?? [];
-    if (!files.length) {
-      return NextResponse.json({ error: "Missing files" }, { status: 400 });
+    const contextError = validateStudyContext(files, authenticatedUid, body.strategyId);
+    if (contextError) {
+      return NextResponse.json({ error: contextError }, { status: 400 });
     }
 
     const modelConfig = resolveModelConfig(body);
+    if (body.count !== undefined && !Number.isFinite(body.count)) {
+      return NextResponse.json({ error: "Invalid question count" }, { status: 400 });
+    }
     const count = Math.max(3, Math.min(5, Math.round(body.count ?? 4)));
     const quiz = await buildMicroQuizContent(files, body.topic, modelConfig, count, {
       currentChapter: body.currentChapter,
@@ -61,7 +66,6 @@ export async function POST(request: Request) {
     if (error instanceof RequestAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
-    console.error("[api/study/micro-quiz] Unhandled error:", error);
     return NextResponse.json({ error: "Invalid request" }, { status: 400 });
   }
 }

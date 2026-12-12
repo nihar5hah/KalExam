@@ -64,7 +64,7 @@ export async function POST(request: Request) {
     if (error instanceof RequestAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
-    console.error("[api/generate-strategy/jobs] POST error:", error);
+    if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
     return NextResponse.json({ error: "Unable to create strategy job" }, { status: 500 });
   }
 }
@@ -75,11 +75,11 @@ export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
     const jobId = searchParams.get("id");
 
-    if (!jobId?.trim()) {
+    if (!jobId?.trim() || jobId.includes("/")) {
       return NextResponse.json({ error: "Missing job id" }, { status: 400 });
     }
 
-    const job = await getStrategyJob(authenticatedUid, jobId);
+    const job = await getStrategyJob(authenticatedUid, jobId, searchParams.get("resume") === "1");
     if (!job) {
       return NextResponse.json({ error: "Job not found" }, { status: 404 });
     }
@@ -93,13 +93,13 @@ export async function GET(request: Request) {
         error: job.error,
         strategy: job.result,
         updatedAt: job.updatedAt,
+        request: job.request,
       },
     });
   } catch (error) {
     if (error instanceof RequestAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
-    console.error("[api/generate-strategy/jobs] GET error:", error);
     return NextResponse.json({ error: "Unable to fetch job" }, { status: 500 });
   }
 }

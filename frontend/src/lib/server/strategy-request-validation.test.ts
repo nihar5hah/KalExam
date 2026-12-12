@@ -1,4 +1,4 @@
-import { validateStrategyRequest } from "./strategy-request-validation";
+import { validateStrategyRequest, validateStudyContext } from "@/lib/server/strategy-request-validation";
 
 const validStorageUrl =
   "https://firebasestorage.googleapis.com/v0/b/demo.appspot.com/o/users%2Fuid123%2Fstudy%2Fnotes.pdf?alt=media";
@@ -65,4 +65,25 @@ describe("validateStrategyRequest", () => {
 
     expect(validateStrategyRequest(request, "uid123")).toBe("study material files payload is invalid.");
   });
+});
+
+describe("study sources", () => {
+  it("allows indexed-only sessions, but rejects missing context", () => {
+    expect(validateStudyContext([], "uid123", "saved-session")).toBeNull();
+    expect(validateStudyContext([], "uid123")).toBeTruthy();
+    expect(validateStudyContext([], "uid123", "  ")).toBeTruthy();
+    expect(validateStudyContext([], "uid123", "a/b")).toBeTruthy();
+  });
+
+  it("validates files even when a strategy ID is present", () => {
+    const files = buildRequest().studyMaterialFiles;
+    expect(validateStudyContext(files, "uid123", "session")).toBeNull();
+    expect(validateStudyContext(files, "another-user", "session")).toBeTruthy();
+    expect(validateStudyContext([...files, null], "uid123")).toBeTruthy();
+  });
+});
+
+it("rejects materials assigned to the wrong category", () => {
+  const request = buildRequest();
+  expect(validateStrategyRequest({ ...request, studyMaterialFiles: request.syllabusFiles }, "uid123")).toBeTruthy();
 });

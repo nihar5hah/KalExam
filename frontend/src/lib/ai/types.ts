@@ -1,3 +1,5 @@
+export const FAST_MODEL = "gemini-3.1-flash-lite-preview";
+
 export type ModelType = "gemini" | "custom";
 
 export type StrategySummary = {
@@ -280,7 +282,7 @@ function normalizeTopics(value: unknown, fallback: StudyTopic[]): StudyTopic[] {
 
       const normalizedTopic: StudyTopic = {
         slug:
-          typeof topic.slug === "string" && topic.slug.trim()
+          typeof topic.slug === "string" && /^[a-zA-Z0-9_-]+$/.test(topic.slug)
             ? topic.slug
             : `${slugifyTopic(parsedFromTitle?.topicTitle ?? title)}-${index + 1}`,
         title: parsedFromTitle?.topicTitle ?? title,
@@ -289,6 +291,8 @@ function normalizeTopics(value: unknown, fallback: StudyTopic[]): StudyTopic[] {
           typeof topic.estimatedTime === "string" && topic.estimatedTime.trim()
             ? topic.estimatedTime
             : inferEstimatedTime(priority),
+        ...(typeof topic.examLikelihoodScore === "number" && topic.examLikelihoodScore >= 0 &&
+          topic.examLikelihoodScore <= 100 && { examLikelihoodScore: topic.examLikelihoodScore }),
         whatToLearn: toArray(topic.whatToLearn),
         explanation:
           typeof topic.explanation === "string" && topic.explanation.trim()
@@ -349,13 +353,20 @@ export function inferChapterPriority(chapter: {
   return "low";
 }
 
-function inferChapterEstimatedTime(priority: TopicPriority, topicCount: number): string {
+export function studyMinutes(estimate?: string): number {
+  const match = estimate?.trim().match(
+    /^(?:\d+(?:\.\d+)?\s*[-–—]\s*)?(\d+(?:\.\d+)?)\s*(h(?:rs?|ours?)?|m(?:ins?|inutes?)?)$/i,
+  );
+  return match ? Math.ceil(Number(match[1]) * (/^h/i.test(match[2]) ? 60 : 1)) : 0;
+}
+
+export function inferChapterEstimatedTime(priority: TopicPriority, topicCount: number): string {
   const count = Math.max(topicCount, 1);
   if (priority === "high") {
     return `${Math.max(2, count)}-${Math.max(3, count + 1)} hours`;
   }
   if (priority === "medium") {
-    return `${Math.max(1, count)}-${Math.max(2, count)} hours`;
+    return count === 1 ? "1-2 hours" : `${count} hours`;
   }
   return "45-90 min";
 }
@@ -369,7 +380,7 @@ function buildChapterFallback(topics: StudyTopic[]): StudyChapter[] {
 
     const existing = grouped.get(chapterNumber);
     if (existing) {
-      existing.topics.push(topic);
+      existing.topics.push({ ...topic, chapterNumber, chapterTitle: existing.chapterTitle });
       continue;
     }
 
@@ -378,7 +389,7 @@ function buildChapterFallback(topics: StudyTopic[]): StudyChapter[] {
       chapterTitle,
       priority: "medium",
       estimatedTime: "1-2 hours",
-      topics: [topic],
+      topics: [{ ...topic, chapterNumber, chapterTitle }],
     });
   }
 
@@ -469,6 +480,12 @@ function normalizeChapters(value: unknown, normalizedTopics: StudyTopic[]): Stud
         chapterNumber,
         chapterTitle,
         weightage: typeof chapter.weightage === "string" && chapter.weightage.trim() ? chapter.weightage : undefined,
+        ...(typeof chapter.materialCoverage === "number" && { materialCoverage: chapter.materialCoverage }),
+        ...(typeof chapter.lowMaterialConfidence === "boolean" && { lowMaterialConfidence: chapter.lowMaterialConfidence }),
+        ...(typeof chapter.materialWarning === "string" && { materialWarning: chapter.materialWarning }),
+        ...(typeof chapter.examLikelihoodSummary?.averageLikelihood === "number" &&
+          typeof chapter.examLikelihoodSummary.highLikelihoodQuestions === "number" &&
+          { examLikelihoodSummary: chapter.examLikelihoodSummary }),
         priority,
         estimatedTime:
           typeof chapter.estimatedTime === "string" && chapter.estimatedTime.trim()
@@ -484,36 +501,36 @@ function normalizeChapters(value: unknown, normalizedTopics: StudyTopic[]): Stud
     return buildChapterFallback(normalizedTopics);
   }
 
-  for (const chapter of chapters) {
-    for (const topic of chapter.topics) {
-      topicByKey.set(topic.slug.toLowerCase(), topic);
-      topicByKey.set(topic.title.toLowerCase().trim(), topic);
-    }
-  }
-
   return chapters.sort((a, b) => a.chapterNumber - b.chapterNumber);
 }
 
 function flattenChapterTopics(chapters: StudyChapter[], fallbackTopics: StudyTopic[]): StudyTopic[] {
-  const merged = new Map<string, StudyTopic>();
+  // The model can return different sets in chapters and the top-level list.
+  const groupedTitles = new Set(chapters.flatMap((chapter) =>
+    chapter.topics.map((topic) => topic.title.toLowerCase()),
+  ));
+  const ungrouped = fallbackTopics.filter((topic) => !groupedTitles.has(topic.title.toLowerCase()));
+  for (const chapter of buildChapterFallback(ungrouped)) {
+    const existing = chapters.find((item) => item.chapterNumber === chapter.chapterNumber);
+    if (existing) {
+      existing.topics.push(...chapter.topics.map((topic) => ({ ...topic, chapterTitle: existing.chapterTitle })));
+    } else {
+      chapters.push(chapter);
+    }
+  }
 
+  const seen = new Set<string>();
   for (const chapter of chapters) {
     for (const topic of chapter.topics) {
-      merged.set(topic.slug.toLowerCase(), {
-        ...topic,
-        chapterNumber: chapter.chapterNumber,
-        chapterTitle: chapter.chapterTitle,
-      });
+      const base = topic.slug;
+      let suffix = 2;
+      while (seen.has(topic.slug.toLowerCase())) {
+        topic.slug = `${base}-${suffix++}`;
+      }
+      seen.add(topic.slug.toLowerCase());
     }
   }
-
-  for (const topic of fallbackTopics) {
-    if (!merged.has(topic.slug.toLowerCase())) {
-      merged.set(topic.slug.toLowerCase(), topic);
-    }
-  }
-
-  return Array.from(merged.values());
+  return chapters.flatMap((chapter) => chapter.topics);
 }
 
 export type FileCategory = "syllabus" | "studyMaterial" | "previousPapers";
@@ -582,7 +599,7 @@ export function normalizeStrategyResult(
   const toStringValue = (value: unknown, fallback: string): string =>
     typeof value === "string" && value.trim() ? value : fallback;
 
-  if ("strategySummary" in strategy) {
+  if ("strategySummary" in strategy || "chapters" in strategy || "topics" in strategy) {
     const strategyValue = strategy as Partial<StrategyResult>;
 
     const fallbackTopics = buildTopicsFromPriorityLists(
@@ -596,6 +613,7 @@ export function normalizeStrategyResult(
     const mergedTopics = flattenChapterTopics(normalizedChapters, normalizedTopics);
 
     return {
+      ...(typeof strategyValue.schemaVersion === "number" && { schemaVersion: strategyValue.schemaVersion }),
       strategySummary: {
         hoursLeft:
           typeof strategyValue.strategySummary?.hoursLeft === "number"
@@ -603,12 +621,12 @@ export function normalizeStrategyResult(
             : hoursLeft,
         estimatedCoverage: toStringValue(
           strategyValue.strategySummary?.estimatedCoverage,
-          "70%"
+          "Not estimated"
         ),
         highImpactTopics:
           typeof strategyValue.strategySummary?.highImpactTopics === "number"
             ? strategyValue.strategySummary.highImpactTopics
-            : toArray(strategyValue.highPriority).length,
+            : mergedTopics.filter((topic) => topic.priority === "high").length,
       },
       highPriority: toArray(strategyValue.highPriority),
       mediumPriority: toArray(strategyValue.mediumPriority),
@@ -618,7 +636,7 @@ export function normalizeStrategyResult(
       modelUsed: toStringValue(strategyValue.modelUsed, modelUsed),
       efficiencyScore: toStringValue(
         strategyValue.efficiencyScore,
-        strategyValue.strategySummary?.estimatedCoverage ?? "70%"
+        strategyValue.strategySummary?.estimatedCoverage ?? "Not estimated"
       ),
       topics: mergedTopics,
       chapters: normalizedChapters,
@@ -637,20 +655,16 @@ export function normalizeStrategyResult(
   return {
     strategySummary: {
       hoursLeft,
-      estimatedCoverage: toStringValue(strategy.estimatedCoverage, "70%"),
+      estimatedCoverage: toStringValue(strategy.estimatedCoverage, "Not estimated"),
       highImpactTopics: toArray(strategy.highPriority).length,
     },
     highPriority: toArray(strategy.highPriority),
     mediumPriority: toArray(strategy.mediumPriority),
     lowPriority: toArray(strategy.lowPriority),
     studyOrder: toArray(strategy.studyOrder),
-    reasoning: [
-      "Appears in previous papers",
-      "Core syllabus concept",
-      "High marks potential",
-    ],
+    reasoning: [],
     modelUsed,
-    efficiencyScore: toStringValue(strategy.estimatedCoverage, "70%"),
+    efficiencyScore: toStringValue(strategy.estimatedCoverage, "Not estimated"),
     topics: fallbackTopics,
     chapters: fallbackChapters,
   };

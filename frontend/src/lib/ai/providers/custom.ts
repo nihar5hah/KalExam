@@ -1,15 +1,11 @@
-import { CustomProviderConfig } from "@/lib/ai/types";
+import type { CustomProviderConfig } from "@/lib/ai/types";
+import { publicHttps, readLimited } from "@/lib/server/public-https";
 
-function normalizeBaseUrl(baseUrl: string): string {
-  return baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
-}
-
-export async function generateWithCustomProvider(
-  prompt: string,
-  config: CustomProviderConfig
-): Promise<string> {
-  const response = await fetch(`${normalizeBaseUrl(config.baseUrl)}/chat/completions`, {
-    method: "POST",
+async function requestCompletion(prompt: string, config: CustomProviderConfig, stream = false): Promise<Response> {
+  const endpoint = new URL(config.baseUrl);
+  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + "/chat/completions";
+  const response = await publicHttps(endpoint, {
+    signal: AbortSignal.timeout(120_000),
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${config.apiKey}`,
@@ -17,23 +13,25 @@ export async function generateWithCustomProvider(
     body: JSON.stringify({
       model: config.modelName,
       temperature: 0.2,
+      stream,
       messages: [
-        {
-          role: "system",
-          content:
-            "You are a study strategy assistant. Return concise, practical exam preparation plans.",
-        },
+        { role: "system", content: "You are a study strategy assistant. Return concise, practical exam preparation plans." },
         { role: "user", content: prompt },
       ],
     }),
   });
-
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Custom provider request failed: ${response.status} ${errorText}`);
+    throw new Error(`Custom provider request failed: ${response.status}`);
   }
+  return response;
+}
 
-  const data = (await response.json()) as {
+export async function generateWithCustomProvider(
+  prompt: string,
+  config: CustomProviderConfig
+): Promise<string> {
+  const response = await requestCompletion(prompt, config);
+  const data = JSON.parse((await readLimited(response, 4 * 1024 * 1024)).toString("utf8")) as {
     choices?: { message?: { content?: string } }[];
   };
 
@@ -64,32 +62,7 @@ export async function generateWithCustomProviderStream(
   config: CustomProviderConfig,
   onDelta: (chunk: string) => void,
 ): Promise<string> {
-  const response = await fetch(`${normalizeBaseUrl(config.baseUrl)}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${config.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: config.modelName,
-      temperature: 0.2,
-      stream: true,
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are a study strategy assistant. Return concise, practical exam preparation plans.",
-        },
-        { role: "user", content: prompt },
-      ],
-    }),
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Custom provider request failed: ${response.status} ${errorText}`);
-  }
-
+  const response = await requestCompletion(prompt, config, true);
   if (!response.body) {
     throw new Error("Custom provider streaming body missing");
   }
@@ -101,11 +74,7 @@ export async function generateWithCustomProviderStream(
 
   while (true) {
     const { value, done } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    buffer += decoder.decode(value, { stream: true });
+    buffer += done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
     buffer = lines.pop() ?? "";
 
@@ -129,6 +98,7 @@ export async function generateWithCustomProviderStream(
       combined += chunk;
       onDelta(chunk);
     }
+    if (done) break;
   }
 
   if (!combined.trim()) {

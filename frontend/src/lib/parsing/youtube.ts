@@ -1,3 +1,4 @@
+import { extractYouTubeVideoId } from "@/lib/server/strategy-request-validation";
 import { YoutubeTranscript } from "youtube-transcript";
 
 import { FAST_MODEL } from "@/lib/ai/modelRouter";
@@ -271,30 +272,7 @@ function toStructuredChunks(
   return result;
 }
 
-export function extractYouTubeVideoId(url: string): string | null {
-  try {
-    const parsed = new URL(url);
-    if (parsed.hostname.includes("youtu.be")) {
-      return parsed.pathname.replace("/", "") || null;
-    }
-
-    if (parsed.hostname.includes("youtube.com")) {
-      const watchId = parsed.searchParams.get("v");
-      if (watchId) {
-        return watchId;
-      }
-      const parts = parsed.pathname.split("/").filter(Boolean);
-      const embedIndex = parts.findIndex((value) => value === "embed" || value === "shorts");
-      if (embedIndex >= 0 && parts[embedIndex + 1]) {
-        return parts[embedIndex + 1];
-      }
-    }
-  } catch {
-    return null;
-  }
-
-  return null;
-}
+export { extractYouTubeVideoId };
 
 export async function ingestYouTubeTranscript(url: string): Promise<YouTubeIngestResult> {
   const videoId = extractYouTubeVideoId(url);
@@ -302,7 +280,6 @@ export async function ingestYouTubeTranscript(url: string): Promise<YouTubeInges
     throw new Error("Invalid YouTube URL");
   }
 
-  const metadata = await fetchYouTubeMetadata(videoId);
   const cacheKey = FAST_MODEL;
   const cached = await readYoutubeReconstructionCacheAdmin(videoId, cacheKey);
   if (cached?.chunks?.length) {
@@ -324,6 +301,7 @@ export async function ingestYouTubeTranscript(url: string): Promise<YouTubeInges
     };
   }
 
+  const metadata = await fetchYouTubeMetadata(videoId);
   let combined = "";
   let rawTranscript = "";
   let summary: string | undefined;

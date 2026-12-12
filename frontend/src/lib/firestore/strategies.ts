@@ -1,6 +1,6 @@
 import {
   Timestamp,
-  addDoc,
+  runTransaction,
   collection,
   doc,
   getDoc,
@@ -12,7 +12,7 @@ import {
   updateDoc,
 } from "firebase/firestore";
 
-import {
+import type {
   ModelType,
   SourceCitation,
   StrategyResult,
@@ -21,6 +21,7 @@ import {
   UploadedFile,
 } from "@/lib/ai/types";
 import { getFirebaseDb } from "@/lib/firebase";
+import { initialStudySession } from "@/lib/firestore/study-sessions";
 import { isFallbackLikeTopicPayload } from "@/lib/study/fallback-detection";
 
 export type StoredStrategy = {
@@ -79,6 +80,9 @@ export type StoredStrategy = {
 
 type CreateStrategyInput = {
   uid: string;
+  jobId: string;
+  subjectName: string;
+  examDate: string | null;
   strategy: StrategyResult;
   hoursLeft: number;
   modelType: ModelType;
@@ -87,19 +91,28 @@ type CreateStrategyInput = {
   previousPaperFiles: UploadedFile[];
 };
 
-export async function createStrategy(input: CreateStrategyInput): Promise<string> {
+export async function createStrategy(input: CreateStrategyInput): Promise<{ strategyId: string; created: boolean }> {
   const db = getFirebaseDb();
-  const strategyRef = await addDoc(collection(db, "users", input.uid, "strategies"), {
-    strategy: input.strategy,
-    createdAt: serverTimestamp(),
-    hoursLeft: input.hoursLeft,
-    modelType: input.modelType,
-    syllabusFiles: input.syllabusFiles,
-    studyMaterialFiles: input.studyMaterialFiles,
-    previousPaperFiles: input.previousPaperFiles,
+  const { uid, jobId, subjectName, examDate, ...plan } = input;
+  const strategyRef = doc(db, "users", uid, "strategies", jobId);
+  const sessionRef = doc(db, "users", uid, "studySessions", jobId);
+  // A poll retry or a second tab may finish the same job. Never reset a student's progress.
+  const created = await runTransaction(db, async (transaction) => {
+    if ((await transaction.get(strategyRef)).exists()) return false;
+    const now = serverTimestamp();
+    transaction.set(strategyRef, { ...plan, createdAt: now, updatedAt: now });
+    transaction.set(sessionRef, initialStudySession({
+      userId: uid,
+      strategyId: jobId,
+      subjectName,
+      examDate,
+      generatedStrategy: plan.strategy,
+      syllabusFiles: plan.syllabusFiles,
+      materialFiles: plan.studyMaterialFiles,
+    }));
+    return true;
   });
-
-  return strategyRef.id;
+  return { strategyId: jobId, created };
 }
 
 export async function getStrategyById(uid: string, strategyId: string): Promise<StoredStrategy | null> {
@@ -141,15 +154,5 @@ export async function saveStudyTopicCache(
 
   await updateDoc(strategyDocRef, {
     [`studyCache.${topicSlug}`]: cacheEntry,
-  });
-}
-
-export async function markTopicCompleted(uid: string, strategyId: string, topicSlug: string) {
-  const db = getFirebaseDb();
-  const strategyDocRef = doc(db, "users", uid, "strategies", strategyId);
-
-  await updateDoc(strategyDocRef, {
-    [`studyProgress.${topicSlug}.completed`]: true,
-    [`studyProgress.${topicSlug}.completedAt`]: serverTimestamp(),
   });
 }

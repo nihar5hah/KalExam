@@ -1,7 +1,9 @@
-import type { UploadedFile } from "@/lib/ai/types";
+import type { CustomProviderConfig, UploadedFile } from "@/lib/ai/types";
 
-const MAX_FILES_PER_CATEGORY = 12;
-const MAX_TEXT_INPUT_LENGTH = 60_000;
+export const MAX_FILE_BYTES = 25 * 1024 * 1024;
+export const MAX_LINKS = 12;
+export const MAX_FILES_PER_CATEGORY = 12;
+export const MAX_TEXT_INPUT_LENGTH = 60_000;
 const ALLOWED_FILE_EXTENSIONS = new Set(["pdf", "docx", "ppt", "pptx"]);
 const ALLOWED_FILE_CATEGORIES = new Set(["syllabus", "studyMaterial", "previousPapers"]);
 const ALLOWED_MODEL_TYPES = new Set(["gemini", "custom"]);
@@ -22,7 +24,7 @@ type StrategyRequestInput = {
 };
 
 function isObjectLike(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isValidUploadedFile(file: unknown): file is UploadedFile {
@@ -31,7 +33,7 @@ function isValidUploadedFile(file: unknown): file is UploadedFile {
   }
 
   return (
-    typeof file.name === "string" &&
+    typeof file.name === "string" && file.name.trim().length > 0 &&
     typeof file.type === "string" &&
     typeof file.url === "string" &&
     typeof file.extension === "string" &&
@@ -43,28 +45,73 @@ function isValidUploadedFile(file: unknown): file is UploadedFile {
 function isValidUploadedFileUrl(rawUrl: string, uid: string): boolean {
   try {
     const url = new URL(rawUrl);
-    if (url.protocol !== "https:" || url.hostname !== "firebasestorage.googleapis.com") {
+    if (url.protocol !== "https:" || url.host !== "firebasestorage.googleapis.com" || url.username || url.password) {
       return false;
     }
 
-    const objectPath = decodeURIComponent(url.pathname.split("/o/")[1]?.split("/")[0] ?? "");
+    const objectPath = decodeURIComponent(url.pathname.match(/^\/v0\/b\/[^/]+\/o\/([^/]+)$/)?.[1] ?? "");
     return objectPath.startsWith(`users/${uid}/`);
   } catch {
     return false;
   }
 }
 
-function validateUploadedFiles(files: unknown, uid: string, label: string): string | null {
+export function extractYouTubeVideoId(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+    const host = url.hostname.replace(/^www\./, "");
+    const parts = url.pathname.split("/").filter(Boolean);
+    let id: string | null = null;
+    if (host === "youtu.be" && parts.length === 1) {
+      id = parts[0];
+    } else if (host === "youtube.com" || host === "m.youtube.com") {
+      if (parts[0] === "watch") id = url.searchParams.get("v");
+      if (["embed", "shorts", "live"].includes(parts[0]) && parts.length === 2) id = parts[1];
+    }
+    return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidYouTubeUrl(url: string): boolean {
+  return Boolean(extractYouTubeVideoId(url));
+}
+
+export function isValidModelBaseUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
+export function isValidCustomModel(config: unknown): config is CustomProviderConfig {
+  return isObjectLike(config)
+    && typeof config.apiKey === "string" && Boolean(config.apiKey.trim())
+    && typeof config.modelName === "string" && Boolean(config.modelName.trim())
+    && typeof config.baseUrl === "string" && isValidModelBaseUrl(config.baseUrl);
+}
+
+export function validateUploadedFiles(
+  files: unknown,
+  uid: string,
+  label = "uploaded",
+  category?: UploadedFile["category"],
+): string | null {
   if (!Array.isArray(files)) {
     return `${label} files payload is invalid.`;
   }
 
-  if (files.length > MAX_FILES_PER_CATEGORY) {
-    return `Too many ${label} files. Upload ${MAX_FILES_PER_CATEGORY} or fewer.`;
+  const maxFiles = category ? MAX_FILES_PER_CATEGORY : MAX_FILES_PER_CATEGORY * ALLOWED_FILE_CATEGORIES.size;
+  if (files.length > maxFiles) {
+    return `Too many ${label} files. Upload ${maxFiles} or fewer.`;
   }
 
   for (const file of files) {
-    if (!isValidUploadedFile(file)) {
+    if (!isValidUploadedFile(file) || (category && file.category !== category)) {
       return `${label} files payload is invalid.`;
     }
 
@@ -78,6 +125,16 @@ function validateUploadedFiles(files: unknown, uid: string, label: string): stri
   }
 
   return null;
+}
+
+export function validateStudyContext(files: unknown, uid: string, strategyId?: string): string | null {
+  if (strategyId != null && (typeof strategyId !== "string" || !strategyId.trim() || strategyId.includes("/"))) {
+    return "Invalid session ID.";
+  }
+  if (!strategyId && Array.isArray(files) && !files.length) {
+    return "Choose a saved session or upload study material.";
+  }
+  return validateUploadedFiles(files, uid);
 }
 
 export function validateStrategyRequest(request: unknown, uid: string): string | null {
@@ -99,16 +156,12 @@ export function validateStrategyRequest(request: unknown, uid: string): string |
     return "Syllabus text payload is invalid.";
   }
 
-  const syllabusTextInput = typedRequest.syllabusTextInput?.trim() ?? "";
+  const syllabusTextInput = typedRequest.syllabusTextInput ?? "";
   if (syllabusTextInput.length > MAX_TEXT_INPUT_LENGTH) {
     return "Syllabus text is too long. Please shorten it and retry.";
   }
 
-  if (typedRequest.modelType !== undefined && typeof typedRequest.modelType !== "string") {
-    return "Model type payload is invalid.";
-  }
-
-  if (typedRequest.modelType && !ALLOWED_MODEL_TYPES.has(typedRequest.modelType)) {
+  if (typedRequest.modelType !== undefined && !ALLOWED_MODEL_TYPES.has(typedRequest.modelType)) {
     return "Model type payload is invalid.";
   }
 
@@ -118,6 +171,10 @@ export function validateStrategyRequest(request: unknown, uid: string): string |
     !isObjectLike(typedRequest.modelConfig)
   ) {
     return "Model configuration payload is invalid.";
+  }
+
+  if (typedRequest.modelType === "custom" && !isValidCustomModel(typedRequest.modelConfig)) {
+    return "Enter a valid HTTPS provider URL, model name and API key.";
   }
 
   if (typedRequest.clientJobId !== undefined && typeof typedRequest.clientJobId !== "string") {
@@ -132,7 +189,7 @@ export function validateStrategyRequest(request: unknown, uid: string): string |
     return "Strategy request payload is invalid.";
   }
 
-  if (!syllabusFiles.length && !syllabusTextInput) {
+  if (!syllabusFiles.length && !syllabusTextInput.trim()) {
     return "Provide a syllabus file or syllabus text.";
   }
   if (!studyMaterialFiles.length) {
@@ -140,8 +197,8 @@ export function validateStrategyRequest(request: unknown, uid: string): string |
   }
 
   return (
-    validateUploadedFiles(syllabusFiles, uid, "syllabus") ??
-    validateUploadedFiles(studyMaterialFiles, uid, "study material") ??
-    validateUploadedFiles(previousPaperFiles, uid, "previous paper")
+    validateUploadedFiles(syllabusFiles, uid, "syllabus", "syllabus") ??
+    validateUploadedFiles(studyMaterialFiles, uid, "study material", "studyMaterial") ??
+    validateUploadedFiles(previousPaperFiles, uid, "previous paper", "previousPapers")
   );
 }

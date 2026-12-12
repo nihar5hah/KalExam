@@ -96,7 +96,7 @@ export function extractSyllabusChapters(
   const lines = normalized.split("\n").map((line) => line.trim()).filter(Boolean);
 
   const chapters: SyllabusChapterHint[] = [];
-  const seen = new Set<string>();
+  const seen = new Set<number>();
 
   for (const line of lines) {
     const match = line.match(
@@ -113,11 +113,10 @@ export function extractSyllabusChapters(
     }
 
     const chapterTitle = (match[2] ?? "").replace(/\s+/g, " ").trim() || `Chapter ${chapterNumber}`;
-    const key = `${chapterNumber}:${chapterTitle.toLowerCase()}`;
-    if (seen.has(key)) {
+    if (seen.has(chapterNumber)) {
       continue;
     }
-    seen.add(key);
+    seen.add(chapterNumber);
 
     const inlineWeightage = match[3]?.trim();
     const bracketWeightage = extractWeightage(match[4] ?? "");

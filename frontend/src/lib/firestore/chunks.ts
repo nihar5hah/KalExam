@@ -11,9 +11,9 @@ import {
 } from "firebase/firestore";
 
 import { getFirebaseDb } from "@/lib/firebase";
-import { ParsedSourceChunk } from "@/lib/parsing/types";
-import { StudySourceType } from "@/lib/firestore/sources";
-import { FirestoreResult, toFirestoreResult } from "@/lib/firestore/error-handling";
+import type { ParsedSourceChunk } from "@/lib/parsing/types";
+import type { StudySourceType } from "@/lib/firestore/sources";
+import { type FirestoreResult, toFirestoreResult } from "@/lib/firestore/error-handling";
 
 export type IndexedChunk = ParsedSourceChunk & {
   sourceId: string;
@@ -107,6 +107,25 @@ export function getEnabledSourceIds(
   );
 }
 
+const BATCH_LIMIT = 400;
+
+async function writeChunks(uid: string, strategyId: string, chunks: IndexedChunk[], version?: number) {
+  const db = getFirebaseDb();
+  const collectionRef = indexedChunkCollection(uid, strategyId);
+  const offsets = new Map<string, number>();
+  for (let index = 0; index < chunks.length; index += BATCH_LIMIT) {
+    const batch = writeBatch(db);
+    for (const chunk of chunks.slice(index, index + BATCH_LIMIT)) {
+      // Retries of an entire source overwrite their own partial writes.
+      const offset = offsets.get(chunk.sourceId) ?? 0;
+      offsets.set(chunk.sourceId, offset + 1);
+      const id = `${version ?? "legacy"}_${chunk.sourceId}_${offset}`;
+      batch.set(doc(collectionRef, id), sanitizeChunkForFirestore({ ...chunk, _v: version }));
+    }
+    await batch.commit();
+  }
+}
+
 export async function replaceIndexedChunks(
   uid: string,
   strategyId: string,
@@ -116,29 +135,25 @@ export async function replaceIndexedChunks(
     return { success: true, data: undefined };
   }
 
+  let activeVersion: number | undefined;
+  try {
+    activeVersion = await getActiveChunkVersion(uid, strategyId);
+    // A failed attempt must never share a version with its retry. Readers expect numbers.
+    const candidate = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
+    const nextVersion = candidate === activeVersion ? candidate + 1 : candidate;
+    await writeChunks(uid, strategyId, chunks, nextVersion);
+    await setActiveChunkVersion(uid, strategyId, nextVersion, chunks.length);
+  } catch (error) {
+    return toFirestoreResult(error, "firestore_write_failed");
+  }
+
   try {
     const db = getFirebaseDb();
     const chunkCollection = indexedChunkCollection(uid, strategyId);
-    const activeVersion = await getActiveChunkVersion(uid, strategyId);
-    const nextVersion = (activeVersion ?? 0) + 1;
-
-    const BATCH_LIMIT = 400;
-    for (let index = 0; index < chunks.length; index += BATCH_LIMIT) {
-      const batch = writeBatch(db);
-      const slice = chunks.slice(index, index + BATCH_LIMIT);
-      for (const chunk of slice) {
-        batch.set(doc(chunkCollection), sanitizeChunkForFirestore({ ...chunk, _v: nextVersion }));
-      }
-      await batch.commit();
-    }
-
-    await setActiveChunkVersion(uid, strategyId, nextVersion, chunks.length);
-
-    const existing = await getDocs(chunkCollection);
-    const oldRefs = existing.docs.filter((item) => {
-      const data = item.data() as IndexedChunkStored;
-      return data._v !== nextVersion;
-    });
+    // Only clean the previous version. Another tab could be preparing its own replacement.
+    const existing = await getDocs(activeVersion === undefined
+      ? chunkCollection : query(chunkCollection, where("_v", "==", activeVersion)));
+    const oldRefs = existing.docs.filter((item) => item.data()._v === activeVersion);
 
     for (let index = 0; index < oldRefs.length; index += BATCH_LIMIT) {
       const batch = writeBatch(db);
@@ -148,12 +163,10 @@ export async function replaceIndexedChunks(
       }
       await batch.commit();
     }
-
-    return { success: true, data: undefined };
-  } catch (error) {
-    console.error("[chunks] replaceIndexedChunks failed:", error);
-    return toFirestoreResult(error, "firestore_write_failed");
+  } catch {
+    // The new index is already active. Its metadata still needs to be saved by the caller.
   }
+  return { success: true, data: undefined };
 }
 
 export async function getIndexedChunks(
@@ -232,7 +245,6 @@ export async function getIndexedChunks(
       },
     };
   } catch (error) {
-    console.error("[chunks] getIndexedChunks failed:", error);
     return toFirestoreResult(error, "firestore_read_failed");
   }
 }
@@ -277,26 +289,10 @@ export async function appendIndexedChunks(
   }
 
   try {
-    const db = getFirebaseDb();
     const activeVersion = await getActiveChunkVersion(uid, strategyId);
-    const chunkCollection = indexedChunkCollection(uid, strategyId);
-    const BATCH_LIMIT = 400;
-    for (let index = 0; index < chunks.length; index += BATCH_LIMIT) {
-      const batch = writeBatch(db);
-      const slice = chunks.slice(index, index + BATCH_LIMIT);
-      for (const chunk of slice) {
-        if (typeof activeVersion === "number") {
-          batch.set(doc(chunkCollection), sanitizeChunkForFirestore({ ...chunk, _v: activeVersion }));
-        } else {
-          batch.set(doc(chunkCollection), sanitizeChunkForFirestore(chunk));
-        }
-      }
-      await batch.commit();
-    }
-
+    await writeChunks(uid, strategyId, chunks, activeVersion);
     return { success: true, data: undefined };
   } catch (error) {
-    console.error("[chunks] appendIndexedChunks failed:", error);
     return toFirestoreResult(error, "firestore_write_failed");
   }
 }

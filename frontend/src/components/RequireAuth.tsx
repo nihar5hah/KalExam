@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 
+import glass from "@/app/glass.module.css";
 import { useAuth } from "@/components/AuthProvider";
 import { TextShimmerWave } from "@/components/ui/text-shimmer-wave";
 
@@ -32,5 +33,5 @@ export function RequireAuth({
     );
   }
 
-  return <>{children}</>;
+  return <div className={glass.workspace}>{children}</div>;
 }

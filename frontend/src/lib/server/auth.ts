@@ -23,13 +23,17 @@ function extractBearerToken(request: Request): string {
   return token;
 }
 
-export async function getAuthenticatedUid(request: Request): Promise<string> {
+export async function getAuthenticatedUid(request: Request, requireRecentLogin = false): Promise<string> {
   const token = extractBearerToken(request);
 
   try {
-    const decoded = await getAdminAuth().verifyIdToken(token);
+    const decoded = await getAdminAuth().verifyIdToken(token, requireRecentLogin);
+    if (requireRecentLogin && (!decoded.auth_time || Date.now() / 1000 - decoded.auth_time > 300)) {
+      throw new RequestAuthError("Sign in again to confirm this action.");
+    }
     return decoded.uid;
-  } catch {
+  } catch (error) {
+    if (error instanceof RequestAuthError) throw error;
     throw new RequestAuthError("Invalid authentication token", 401);
   }
 }

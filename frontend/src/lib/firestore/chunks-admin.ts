@@ -65,33 +65,8 @@ export async function getIndexedChunksAdmin(
   strategyId: string,
 ): Promise<IndexedChunkBundle> {
   const db = getAdminFirestore();
-  const sourcesRef = db
-    .collection("users")
-    .doc(uid)
-    .collection("strategies")
-    .doc(strategyId)
-    .collection("sources");
-
-  const sourcesSnapshot = await sourcesRef.get();
-
-  const sourceTypeMap = new Map<string, StudySourceType>();
-  const enabledSourceTitleToId = new Map<string, string>();
-  const enabledSourceIds = new Set<string>();
-
-  sourcesSnapshot.docs.forEach((item) => {
-    const data = item.data() as {
-      enabled?: boolean;
-      type?: StudySourceType;
-      title?: string;
-    };
-    sourceTypeMap.set(item.id, data.type ?? "text");
-    if (data.enabled !== false) {
-      enabledSourceIds.add(item.id);
-      if (data.title?.trim()) {
-        enabledSourceTitleToId.set(normalizeSourceTitle(data.title), item.id);
-      }
-    }
-  });
+  const { sourceTypeMap, enabledSourceTitleToId, enabledSourceIds } =
+    await getEnabledSourceBundleAdmin(uid, strategyId);
 
   if (!enabledSourceIds.size) {
     return {
@@ -127,7 +102,7 @@ export async function getIndexedChunksAdmin(
     .flatMap((snapshot) => snapshot.docs)
     .map((item) => item.data() as IndexedChunkStored);
 
-  let filteredChunks = rawChunks.filter((chunk) => {
+  const filteredChunks = rawChunks.filter((chunk) => {
     const versionMatches =
       typeof activeVersion === "number"
         ? chunk._v === activeVersion
@@ -135,25 +110,9 @@ export async function getIndexedChunksAdmin(
     return versionMatches && enabledSourceIds.has(chunk.sourceId);
   });
 
-  if (filteredChunks.length === 0 && rawChunks.length > 0) {
-    console.warn("[chunks-admin] version filter yielded 0 chunks — ignoring version", {
-      uid,
-      strategyId,
-      activeVersion,
-      rawChunkCount: rawChunks.length,
-      chunkVersions: [...new Set(rawChunks.map((chunk) => chunk._v))],
-    });
-    filteredChunks = rawChunks.filter((chunk) => enabledSourceIds.has(chunk.sourceId));
-  }
-
-  const chunks = filteredChunks.map((chunk) => ({
-      sourceId: chunk.sourceId,
-      text: chunk.text,
-      sourceType: chunk.sourceType,
-      sourceName: chunk.sourceName,
-      sourceYear: chunk.sourceYear,
-      section: chunk.section,
-    }));
+  const chunks = filteredChunks.map(({ sourceId, text, sourceType, sourceName, sourceYear, section }) => ({
+    sourceId, text, sourceType, sourceName, sourceYear, section,
+  }));
 
   return {
     chunks,

@@ -1,97 +1,66 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { MutableRefObject } from "react";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 
-import { StudyTopic } from "@/lib/ai/types";
+import type { StudyPlan } from "@/components/hooks/use-study-session";
 import {
-  StrategyResult,
-} from "@/lib/ai/types";
-import { markTopicCompleted } from "@/lib/firestore/strategies";
-import { markTopicCompletedInSession } from "@/lib/firestore/study-sessions";
+  markTopicCompletedInSession,
+  markTopicLearningInSession,
+  markTopicSkippedInSession,
+} from "@/lib/firestore/study-sessions";
 
-export type UseTopicProgressParams = {
-  uid: string | undefined;
-  strategyId: string | null;
-  topic: StudyTopic | null;
-  strategy: StrategyResult | null;
-  initialCompletionMap: Record<string, boolean>;
-  topicOpenedAtRef: MutableRefObject<number | null>;
-  showErrorToast: (context: string, rawError: unknown) => void;
-  showResultToast: <T>(context: string, result: import("@/lib/firestore/error-handling").FirestoreResult<T>) => void;
+export function useTopicProgress({ uid, strategyId, topic, session, stored, strategy }: StudyPlan): {
   completed: boolean;
-  setCompleted: (value: boolean | ((prev: boolean) => boolean)) => void;
-};
+  saving: boolean;
+  completedCount: number;
+  markCompleted: () => Promise<void>;
+  skip: () => void;
+} {
+  const finished = (slug: string) => session?.topicProgress?.[slug]?.status === "completed"
+    || Boolean(stored.studyProgress?.[slug]?.completed);
+  const [completed, setCompleted] = useState(() => finished(topic.slug));
+  const [saving, setSaving] = useState(false);
+  const completedCount = strategy.topics.filter(({ slug }) => slug === topic.slug ? completed : finished(slug)).length;
 
-export function useTopicProgress({
-  uid,
-  strategyId,
-  topic,
-  strategy,
-  initialCompletionMap,
-  topicOpenedAtRef,
-  showErrorToast,
-  showResultToast,
-  completed,
-  setCompleted,
-}: UseTopicProgressParams) {
-  const [topicCompletionMap, setTopicCompletionMap] = useState<Record<string, boolean>>(initialCompletionMap);
-
-  // Sync with initialCompletionMap when it changes (e.g., on strategy/topic change)
-  useEffect(() => {
-    setTopicCompletionMap(initialCompletionMap);
-  }, [initialCompletionMap]);
+  const openedAt = useRef(0);
+  const done = useRef(completed);
+  const learning = useRef<Promise<void> | null>(null);
 
   useEffect(() => {
-    if (!topic) {
-      setCompleted(false);
-      return;
+    let active = true;
+    async function start() {
+      // Defer the write until React has committed this visit.
+      await Promise.resolve();
+      if (!active) return;
+      openedAt.current = Date.now();
+      if (!session || done.current) return;
+      const result = await markTopicLearningInSession(uid, strategyId, topic.slug);
+      if (active && !result.success) toast.warning("We couldn’t save your visit to this topic.");
     }
+    learning.current = start();
+    return () => { active = false; };
+  }, [uid, strategyId, topic.slug, session]);
 
-    setCompleted(Boolean(topicCompletionMap[topic.slug]));
-  }, [topic, topicCompletionMap, setCompleted]);
-
-  const globalProgress = useMemo(() => {
-    if (!strategy) return { completed: 0, total: 0, percent: 0 };
-    const total = strategy.topics.length;
-    const completedCount = Object.values(topicCompletionMap).filter(Boolean).length;
-    return {
-      completed: completedCount,
-      total,
-      percent: total ? Math.round((completedCount / total) * 100) : 0,
-    };
-  }, [strategy, topicCompletionMap]);
-
-  const handleMarkCompleted = useCallback(async () => {
-    if (!uid || !strategyId || !topic) return;
-
+  async function markCompleted() {
+    if (done.current) return;
+    done.current = true;
+    setSaving(true);
     try {
-      const openedAt = topicOpenedAtRef.current ?? Date.now();
-      const elapsedSeconds = Math.max(0, Math.round((Date.now() - openedAt) / 1000));
-
-      const [, sessionResult] = await Promise.all([
-        markTopicCompleted(uid, strategyId, topic.slug),
-        markTopicCompletedInSession(uid, strategyId, topic.slug, elapsedSeconds, 80),
-      ]);
-
-      if (sessionResult && !sessionResult.success) {
-        showResultToast("markTopicCompletedInSession", sessionResult);
-        return;
-      }
-
+      await learning.current;
+      const elapsed = Math.max(0, Math.round((Date.now() - openedAt.current) / 1000));
+      const result = await markTopicCompletedInSession(uid, strategyId, topic.slug, elapsed);
+      if (!result.success) throw new Error("Could not save completion");
       setCompleted(true);
-      setTopicCompletionMap((current) => ({
-        ...current,
-        [topic.slug]: true,
-      }));
-    } catch (error) {
-      showErrorToast("handleMarkCompleted", error);
+    } catch {
+      done.current = false;
+      toast.error("Couldn’t mark this topic complete. Please try again.");
+    } finally {
+      setSaving(false);
     }
-  }, [uid, strategyId, topic, setCompleted, showErrorToast, showResultToast, topicOpenedAtRef]);
+  }
 
-  return {
-    completed,
-    topicCompletionMap,
-    globalProgress,
-    handleMarkCompleted,
-    setTopicCompletionMap,
-  };
+  function skip() {
+    if (session && !done.current) void markTopicSkippedInSession(uid, strategyId, topic.slug);
+  }
+
+  return { completed, saving, completedCount, markCompleted, skip };
 }

@@ -1,1113 +1,651 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import { getDownloadURL, ref, uploadBytesResumable } from "firebase/storage";
+import {
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  Circle,
+  Clock3,
+  Files,
+  Loader2,
+  RefreshCw,
+} from "lucide-react";
+import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 
+import glass from "@/app/glass.module.css";
 import { useAuth } from "@/components/AuthProvider";
 import { FileUploadGroup } from "@/components/FileUploadGroup";
+import {
+  enabledStudyFiles,
+  formatExamTimeRemaining,
+  getStudySignature,
+  requestStudy,
+  setStudyModelPayload,
+  STUDY_CACHE_SCHEMA_VERSION,
+  type LearnItemApiResponse,
+  type SourceIndexResponse,
+  type StudyContext,
+  type StudyModelPayload,
+  type TopicStudyApiResponse,
+} from "@/components/hooks/study-types";
+import { useStrategyJob, type StrategyJobStage } from "@/components/hooks/use-strategy-job";
 import { ModelSwitcher } from "@/components/ModelSwitcher";
-import { useStrategyJob } from "@/components/hooks/use-strategy-job";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { CustomProviderConfig, FileCategory, ModelType, StrategyResult, UploadedFile } from "@/lib/ai/types";
-import { FAST_MODEL } from "@/lib/ai/modelRouter";
+import {
+  FAST_MODEL,
+  type CustomProviderConfig,
+  type FileCategory,
+  type ModelType,
+  type StrategyResult,
+  type UploadedFile,
+} from "@/lib/ai/types";
 import { getFirebaseStorage } from "@/lib/firebase";
 import { replaceIndexedChunks } from "@/lib/firestore/chunks";
 import { upsertStudySource } from "@/lib/firestore/sources";
 import { createStrategy, saveStudyTopicCache } from "@/lib/firestore/strategies";
+import { saveStudyAnswerCacheToSession } from "@/lib/firestore/study-sessions";
+import { getUserPreferences } from "@/lib/firestore/user-preferences";
 import {
-  createStudySession,
-  saveStudyAnswerCacheToSession,
-  saveTopicCacheToSession,
-} from "@/lib/firestore/study-sessions";
+  extractYouTubeVideoId,
+  isValidModelBaseUrl,
+  MAX_FILE_BYTES,
+  MAX_FILES_PER_CATEGORY,
+  MAX_LINKS,
+  MAX_TEXT_INPUT_LENGTH,
+  validateStrategyRequest,
+} from "@/lib/server/strategy-request-validation";
 import { isFallbackLikeLearnPayload, isFallbackLikeTopicPayload } from "@/lib/study/fallback-detection";
 
-export type StrategyJobStage =
-  | "queued"
-  | "extracting_text"
-  | "analyzing_chapters"
-  | "generating_strategy"
-  | "preparing_study_content"
-  | "complete"
-  | "failed";
-
-type GenerateStrategyApiResponse = {
-  strategy: StrategyResult;
+type StrategyRequest = {
+  clientJobId: string;
+  hoursLeft: number;
+  syllabusFiles: UploadedFile[];
+  syllabusTextInput: string;
+  studyMaterialFiles: UploadedFile[];
+  previousPaperFiles: UploadedFile[];
+  modelType: ModelType;
 };
 
-type CreateStrategyJobApiResponse = {
+type PendingJob = {
   jobId: string;
-  status: "running" | "complete" | "failed";
-  stage: StrategyJobStage;
-  progress: number;
+  examDate: string;
+  youtubeUrls: string[];
+  request?: StrategyRequest;
 };
 
-type IndexedSourceApiRecord = {
-  id: string;
-  type: "pdf" | "ppt" | "docx" | "text" | "youtube" | "url";
-  title: string;
-  status: "indexed" | "error";
-  enabled: boolean;
-  fileUrl?: string;
-  youtubeUrl?: string;
-  websiteUrl?: string;
-  videoId?: string;
-  aiGeneratedTranscript?: boolean;
-  transcriptSource?: "captions" | "ai-reconstructed";
-  videoLanguage?: "english" | "hindi" | "other";
-  translatedToEnglish?: boolean;
-  chunkCount: number;
-  errorMessage?: string;
+const JOB_KEY = "kalexam:active-strategy-job";
+const JOB_LABEL: Record<StrategyJobStage, string> = {
+  queued: "Waiting to start",
+  extracting_text: "Reading your materials",
+  analyzing_chapters: "Matching notes to chapters",
+  generating_strategy: "Prioritizing topics",
+  preparing_study_content: "Organizing your plan",
+  complete: "Plan ready",
+  failed: "Generation stopped",
 };
 
-type SourceIndexResponse = {
-  sources: IndexedSourceApiRecord[];
-  chunks: Array<{
-    sourceId: string;
-    text: string;
-    sourceType: "Previous Paper" | "Question Bank" | "Study Material" | "Syllabus Derived";
-    sourceName: string;
-    sourceYear?: string;
-    section: string;
-  }>;
-};
-
-const SUPPORTED_EXTENSIONS = new Set(["pdf", "docx", "ppt", "pptx"]);
-const ACTIVE_STRATEGY_JOB_KEY = "kalexam:active-strategy-job";
-const RESUMABLE_JOB_MAX_AGE_MS = 6 * 60 * 60 * 1000;
-
-type ProgressStage =
-  | "idle"
-  | "uploading"
-  | "extracting"
-  | "analyzing"
-  | "strategy"
-  | "content"
-  | "done";
-
-const STAGE_LABELS: Record<ProgressStage, string> = {
+const STAGES = {
   idle: "",
-  uploading: "Uploading files...",
-  extracting: "Extracting text from uploaded files...",
-  analyzing: "Analyzing syllabus & chapters...",
-  strategy: "Generating exam session...",
-  content: "Building learning roadmap...",
-  done: "Completed.",
+  uploading: "Uploading your files",
+  starting: "Connecting to your session",
+  running: "Building your study plan",
+  saving: "Saving your study plan",
+  indexing: "Preparing sources for study",
+  done: "Opening your plan",
 };
 
-const JOB_STAGE_TO_UI: Record<StrategyJobStage, ProgressStage> = {
-  queued: "extracting",
-  extracting_text: "extracting",
-  analyzing_chapters: "analyzing",
-  generating_strategy: "strategy",
-  preparing_study_content: "content",
-  complete: "done",
-  failed: "strategy",
-};
+const field = "w-full min-w-0 rounded-xl border border-white/15 bg-black/25 px-3 py-2.5 text-base text-white placeholder:text-neutral-500 focus:border-orange-400 focus:outline-none sm:text-sm";
+const primary = `${glass.primary} min-h-11 rounded-full px-5 font-semibold`;
 
-const STUDY_CACHE_SCHEMA_VERSION = "v3";
-
-function getFileExtension(fileName: string): string {
-  const pieces = fileName.split(".");
-  return pieces.length > 1 ? pieces[pieces.length - 1].toLowerCase() : "";
+function videoLinks(input: string): string[] {
+  return [...new Set(input.split(/[\s,]+/).filter(Boolean).map((link) => {
+    const id = extractYouTubeVideoId(link);
+    return id ? `https://www.youtube.com/watch?v=${id}` : "";
+  }))];
 }
 
-function ensureSupportedFiles(files: File[]): string[] {
-  return files
-    .filter((file) => !SUPPORTED_EXTENSIONS.has(getFileExtension(file.name)))
-    .map((file) => file.name);
-}
-
-function deriveSubjectName(strategy: StrategyResult, syllabusFiles: UploadedFile[]): string {
-  const firstChapter = strategy.chapters[0]?.chapterTitle?.trim();
-  if (firstChapter) {
-    return firstChapter;
+// Keep keys, signed download URLs and syllabus content out of browser storage.
+function rememberJob(userId: string, job: PendingJob | null): void {
+  try {
+    if (!job?.jobId) {
+      sessionStorage.removeItem(JOB_KEY);
+      return;
+    }
+    const { jobId, examDate, youtubeUrls } = job;
+    sessionStorage.setItem(JOB_KEY, JSON.stringify({
+      userId, jobId, examDate, youtubeUrls, createdAt: Date.now(),
+    }));
+  } catch {
+    if (job) toast.warning("Keep this tab open. Your browser has disabled session recovery.");
   }
+}
 
-  const firstSyllabus = syllabusFiles[0]?.name?.replace(/\.[^/.]+$/, "").trim();
-  if (firstSyllabus) {
-    return firstSyllabus;
+function readJob(userId: string): PendingJob | null {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(JOB_KEY) ?? "null");
+    if (!saved || saved.userId !== userId || typeof saved.createdAt !== "number" ||
+        Date.now() - saved.createdAt > 6 * 60 * 60 * 1000 || typeof saved.jobId !== "string" ||
+        !/^[a-zA-Z0-9_-]+$/.test(saved.jobId)) return null;
+    const examDate = saved.examDate ?? saved.context?.examDate;
+    const links = saved.youtubeUrls ?? saved.context?.youtubeUrlsInput;
+    return {
+      jobId: saved.jobId,
+      examDate: typeof examDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(examDate) ? examDate : "",
+      youtubeUrls: videoLinks(String(links ?? "")).filter(Boolean).slice(0, MAX_LINKS),
+    };
+  } catch {
+    return null;
   }
-
-  return "Untitled Subject";
 }
 
-async function uploadSingleFile(
-  file: File,
-  folderName: string,
-  category: FileCategory,
-  onProgress: (progress: number) => void,
-): Promise<UploadedFile> {
-  const storage = getFirebaseStorage();
-  const storageRef = ref(storage, `${folderName}/${Date.now()}_${file.name}`);
-  const uploadTask = uploadBytesResumable(storageRef, file);
-
-  return new Promise<UploadedFile>((resolve, reject) => {
-    uploadTask.on(
-      "state_changed",
-      (snapshot) => {
-        const progress = Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100);
-        onProgress(progress);
-      },
-      (error) => {
-        reject(error);
-      },
-      async () => {
-        const downloadUrl = await getDownloadURL(uploadTask.snapshot.ref);
-        resolve({
-          name: file.name,
-          type: file.type,
-          url: downloadUrl,
-          extension: getFileExtension(file.name),
-          category,
-        });
-      },
-    );
-  });
-}
-
-async function uploadCollection(
+async function uploadFiles(
   files: File[],
-  folderName: string,
   category: FileCategory,
-  onCollectionProgress: (progress: number) => void,
+  folder: string,
+  signal: AbortSignal,
+  onBytes: (bytes: number) => void,
 ): Promise<UploadedFile[]> {
-  if (!files.length) {
-    return [];
-  }
-
   const uploaded: UploadedFile[] = [];
-  for (let index = 0; index < files.length; index += 1) {
-    const file = files[index];
-    const item = await uploadSingleFile(file, folderName, category, (fileProgress) => {
-      const progress = Math.round(((index + fileProgress / 100) / files.length) * 100);
-      onCollectionProgress(progress);
+  for (const file of files) {
+    signal.throwIfAborted();
+    const path = `${folder}/${crypto.randomUUID()}_${file.name}`;
+    const task = uploadBytesResumable(ref(getFirebaseStorage(), path), file);
+    const cancel = () => task.cancel();
+    signal.addEventListener("abort", cancel);
+    let transferred = 0;
+    const unsubscribe = task.on("state_changed", ({ bytesTransferred }) => {
+      onBytes(bytesTransferred - transferred);
+      transferred = bytesTransferred;
     });
-    uploaded.push(item);
+    try {
+      const snapshot = await task;
+      uploaded.push({
+        name: file.name,
+        type: file.type,
+        extension: file.name.split(".").pop()!.toLowerCase(),
+        category,
+        url: await getDownloadURL(snapshot.ref),
+      });
+    } finally {
+      unsubscribe();
+      signal.removeEventListener("abort", cancel);
+    }
   }
-
-  onCollectionProgress(100);
   return uploaded;
 }
 
-type JobContextData = {
-  clientJobId: string;
-  uploadedSyllabus: UploadedFile[];
-  uploadedMaterial: UploadedFile[];
-  uploadedPrevious: UploadedFile[];
-  normalizedSyllabusText: string;
-  hoursLeft: number;
-  modelType: ModelType;
-  customConfig: CustomProviderConfig;
-  examDate: string;
-  youtubeUrlsInput: string;
-};
-
-type JobContext = JobContextData | null;
-
-type PersistedStrategyJob = {
-  jobId: string;
-  userId: string;
-  createdAt: number;
-  context: JobContextData;
-};
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+async function precomputeTopics(
+  context: Omit<StudyContext, "topic">,
+  strategy: StrategyResult,
+  signature: string,
+): Promise<void> {
+  const { uid, strategyId, model } = context;
+  const priority = { high: 3, medium: 2, low: 1 };
+  const top = [...strategy.topics].sort((a, b) =>
+    (b.examLikelihoodScore ?? 0) - (a.examLikelihoodScore ?? 0) || priority[b.priority] - priority[a.priority],
+  ).slice(0, 3);
+  const cache = { signature, schemaVersion: STUDY_CACHE_SCHEMA_VERSION };
+  const defaultModel = model.modelConfig?.modelName ?? FAST_MODEL;
+  await Promise.allSettled(top.map(async (topic) => {
+    const study = { ...context, topic: topic.title, currentChapter: topic.chapterTitle };
+    const content = await requestStudy<TopicStudyApiResponse>(study, "topic", {
+      priority: topic.priority, outlineOnly: false, studyMode: "precompute", userIntent: "precompute top-priority topic summary",
+    });
+    if (content.routingMeta?.fallbackTriggered || isFallbackLikeTopicPayload(content)) return;
+    await saveStudyTopicCache(uid, strategyId, topic.slug, { ...cache, content, generatedAt: new Date().toISOString() });
+    const item = content.whatToLearn?.[0];
+    if (!item?.trim()) return;
+    const answer = await requestStudy<LearnItemApiResponse>(study, "learn-item", {
+      item, studyMode: "precompute", userIntent: "precompute learn-now answer",
+    });
+    if (!answer.fullAnswer?.trim() || answer.routingMeta?.fallbackTriggered || isFallbackLikeLearnPayload(answer)) return;
+    await saveStudyAnswerCacheToSession(uid, strategyId, `${topic.slug}:${item}`, {
+      ...cache, item, answer, model: answer.routingMeta?.modelUsed ?? defaultModel,
+    });
+  }));
 }
 
-function isModelType(value: unknown): value is ModelType {
-  return value === "gemini" || value === "custom";
-}
-
-function isCustomProviderConfig(value: unknown): value is CustomProviderConfig {
-  return (
-    isRecord(value) &&
-    typeof value.baseUrl === "string" &&
-    typeof value.apiKey === "string" &&
-    typeof value.modelName === "string"
-  );
-}
-
-function isUploadedFile(value: unknown): value is UploadedFile {
-  return (
-    isRecord(value) &&
-    typeof value.name === "string" &&
-    typeof value.type === "string" &&
-    typeof value.url === "string" &&
-    typeof value.extension === "string" &&
-    (value.category === "syllabus" ||
-      value.category === "studyMaterial" ||
-      value.category === "previousPapers")
-  );
-}
-
-function isUploadedFileArray(value: unknown): value is UploadedFile[] {
-  return Array.isArray(value) && value.every(isUploadedFile);
-}
-
-function isJobContextData(value: unknown): value is JobContextData {
-  return (
-    isRecord(value) &&
-    typeof value.clientJobId === "string" &&
-    isUploadedFileArray(value.uploadedSyllabus) &&
-    isUploadedFileArray(value.uploadedMaterial) &&
-    isUploadedFileArray(value.uploadedPrevious) &&
-    typeof value.normalizedSyllabusText === "string" &&
-    typeof value.hoursLeft === "number" &&
-    isModelType(value.modelType) &&
-    isCustomProviderConfig(value.customConfig) &&
-    typeof value.examDate === "string" &&
-    typeof value.youtubeUrlsInput === "string"
-  );
-}
-
-function readPersistedStrategyJob(userId: string): PersistedStrategyJob | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-
-  try {
-    const raw = sessionStorage.getItem(ACTIVE_STRATEGY_JOB_KEY);
-    if (!raw) {
-      return null;
-    }
-
-    const parsed = JSON.parse(raw) as unknown;
-    if (
-      !isRecord(parsed) ||
-      typeof parsed.jobId !== "string" ||
-      typeof parsed.userId !== "string" ||
-      typeof parsed.createdAt !== "number" ||
-      !isJobContextData(parsed.context)
-    ) {
-      sessionStorage.removeItem(ACTIVE_STRATEGY_JOB_KEY);
-      return null;
-    }
-
-    if (parsed.userId !== userId || Date.now() - parsed.createdAt > RESUMABLE_JOB_MAX_AGE_MS) {
-      sessionStorage.removeItem(ACTIVE_STRATEGY_JOB_KEY);
-      return null;
-    }
-
-    return {
-      jobId: parsed.jobId,
-      userId: parsed.userId,
-      createdAt: parsed.createdAt,
-      context: parsed.context,
-    };
-  } catch {
-    sessionStorage.removeItem(ACTIVE_STRATEGY_JOB_KEY);
-    return null;
-  }
-}
-
-function persistStrategyJob(jobId: string, userId: string, context: JobContextData): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-
-  sessionStorage.setItem(
-    ACTIVE_STRATEGY_JOB_KEY,
-    JSON.stringify({
-      jobId,
-      userId,
-      createdAt: Date.now(),
-      context,
-    } satisfies PersistedStrategyJob),
-  );
-}
-
-function clearPersistedStrategyJob(): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-
-  sessionStorage.removeItem(ACTIVE_STRATEGY_JOB_KEY);
-}
-
-export function UploadForm() {
+export function UploadForm(): React.JSX.Element | null {
   const router = useRouter();
   const { user } = useAuth();
-
+  const uid = user?.uid;
   const [syllabusFiles, setSyllabusFiles] = useState<File[]>([]);
-  const [syllabusTextInput, setSyllabusTextInput] = useState("");
-  const [studyMaterialFiles, setStudyMaterialFiles] = useState<File[]>([]);
-  const [previousPaperFiles, setPreviousPaperFiles] = useState<File[]>([]);
-  const [hoursLeft, setHoursLeft] = useState<number>(6);
+  const [syllabusText, setSyllabusText] = useState("");
+  const [materials, setMaterials] = useState<File[]>([]);
+  const [papers, setPapers] = useState<File[]>([]);
+  const [hours, setHours] = useState<string | null>(null);
   const [examDate, setExamDate] = useState("");
-  const [youtubeUrlsInput, setYoutubeUrlsInput] = useState("");
+  const [links, setLinks] = useState("");
+  const [provider, setProvider] = useState<ModelType | null>(null);
+  const [config, setConfig] = useState<CustomProviderConfig>({ baseUrl: "", apiKey: "", modelName: "" });
 
-  const [modelType, setModelType] = useState<ModelType>("gemini");
-  const [customConfig, setCustomConfig] = useState<CustomProviderConfig>({
-    baseUrl: "",
-    apiKey: "",
-    modelName: "",
-  });
-
-  const [loading, setLoading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
-  const [progressStage, setProgressStage] = useState<ProgressStage>("idle");
-  const [error, setError] = useState<string | null>(null);
-  const [resumeMessage, setResumeMessage] = useState<string | null>(null);
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
-
-  const jobContextRef = useRef<JobContext>(null);
-  const completedJobIdsRef = useRef(new Set<string>());
-
-  const getStrategyJobToken = useCallback(async () => {
-    if (!user) {
-      throw new Error("Not authenticated");
-    }
-
-    return user.getIdToken();
-  }, [user]);
-
-  const { job, isPolling, error: jobError } = useStrategyJob({
-    jobId: activeJobId,
-    getIdToken: getStrategyJobToken,
-  });
-
-  const animateProgressTo = useCallback(async (target: number, durationMs = 600) => {
-    const start = uploadProgress;
-    const delta = Math.max(0, target - start);
-    if (!delta) {
-      return;
-    }
-
-    const startTs = Date.now();
-    await new Promise<void>((resolve) => {
-      const timer = setInterval(() => {
-        const elapsed = Date.now() - startTs;
-        const ratio = Math.min(1, elapsed / durationMs);
-        const next = Math.round(start + delta * ratio);
-        setUploadProgress(next);
-        if (ratio >= 1) {
-          clearInterval(timer);
-          resolve();
-        }
-      }, 40);
-    });
-  }, [uploadProgress]);
-
-  const triggerStrategyJobRun = useCallback(async (jobId: string, context: JobContextData) => {
-    if (!user) {
-      throw new Error("You must be signed in to generate a session.");
-    }
-
-    const token = await user.getIdToken();
-    const response = await fetch("/api/generate-strategy/jobs/run", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        jobId,
-        request: {
-          clientJobId: context.clientJobId,
-          hoursLeft: context.hoursLeft,
-          syllabusFiles: context.uploadedSyllabus,
-          syllabusTextInput: context.normalizedSyllabusText,
-          studyMaterialFiles: context.uploadedMaterial,
-          previousPaperFiles: context.uploadedPrevious,
-          modelType: context.modelType,
-          modelConfig: context.modelType === "custom" ? context.customConfig : null,
-        },
-      }),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({ error: "Unable to run strategy job" }));
-      throw new Error(String(errorData.error || "Unable to run strategy job"));
-    }
-  }, [user]);
+  const [stage, setStage] = useState<keyof typeof STAGES>("idle");
+  const [progress, setProgress] = useState(0);
+  const [pending, setPending] = useState<PendingJob | null>(() => user ? readJob(user.uid) : null);
+  const [error, setError] = useState("");
+  const active = useRef<AbortController | null>(null);
+  const modelType = provider ?? "gemini";
+  const hoursLeft = Number(hours ?? "6");
+  const youtubeUrls = videoLinks(links);
+  const hasSyllabus = Boolean(syllabusFiles.length || syllabusText.trim());
+  const now = new Date();
+  const today = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
 
   useEffect(() => {
-    if (!user || activeJobId || jobContextRef.current) {
-      return;
-    }
-
-    const persisted = readPersistedStrategyJob(user.uid);
-    if (!persisted) {
-      return;
-    }
-
-    jobContextRef.current = persisted.context;
-    setResumeMessage("Recovered your in-progress generation.");
-    setLoading(true);
-    setProgressStage("extracting");
-    setUploadProgress(35);
-    setActiveJobId(persisted.jobId);
-
-    void triggerStrategyJobRun(persisted.jobId, persisted.context).catch((runError) => {
-      const message = runError instanceof Error ? runError.message : "Unable to resume session generation.";
-      setError(message);
-      setLoading(false);
-    });
-  }, [activeJobId, triggerStrategyJobRun, user]);
-
-  // Update progress UI from hook state
-  useEffect(() => {
-    if (job && isPolling) {
-      setProgressStage(JOB_STAGE_TO_UI[job.stage]);
-      const cappedProgress = Math.min(99, Math.max(35, job.progress));
-      setUploadProgress((current) => Math.max(current, cappedProgress));
-    }
-  }, [job, isPolling]);
-
-  // Handle job completion
-  useEffect(() => {
-    if (!job || job.stage !== "complete" || !job.strategy) {
-      return;
-    }
-
-    const completedJobId = job.id;
-    if (completedJobIdsRef.current.has(completedJobId)) {
-      return;
-    }
-
-    completedJobIdsRef.current.add(completedJobId);
-
-    const context = jobContextRef.current;
-    if (!context || !job.strategy) {
-      completedJobIdsRef.current.delete(completedJobId);
-      return;
-    }
-
-    const strategyResult = job.strategy as StrategyResult;
-
-    async function finishJob() {
-      if (!user || !context) {
-        return;
-      }
-
-      const data: GenerateStrategyApiResponse = { strategy: strategyResult };
-      const {
-        uploadedSyllabus,
-        uploadedMaterial,
-        uploadedPrevious,
-        normalizedSyllabusText,
-        hoursLeft: jobHoursLeft,
-        modelType: jobModelType,
-        customConfig: jobCustomConfig,
-        examDate: jobExamDate,
-        youtubeUrlsInput: jobYoutubeUrlsInput,
-      } = context;
-
-      try {
-        const strategyId = await createStrategy({
-          uid: user.uid,
-          strategy: data.strategy,
-          hoursLeft: jobHoursLeft,
-          modelType: jobModelType,
-          syllabusFiles: uploadedSyllabus,
-          studyMaterialFiles: uploadedMaterial,
-          previousPaperFiles: uploadedPrevious,
-        });
-
-        const subjectName = deriveSubjectName(data.strategy, uploadedSyllabus);
-        await createStudySession({
-          userId: user.uid,
-          strategyId,
-          subjectName,
-          syllabusFiles: uploadedSyllabus,
-          materialFiles: uploadedMaterial,
-          generatedStrategy: data.strategy,
-          examDate: jobExamDate || null,
-        });
-
-        const youtubeUrls = jobYoutubeUrlsInput
-          .split(/\n|,/)
-          .map((item) => item.trim())
-          .filter((item) => item.startsWith("http"));
-
-        try {
-          const sourceIndexResponse = await fetch("/api/sources/index", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${await user.getIdToken()}`,
-            },
-            body: JSON.stringify({
-              files: [...uploadedSyllabus, ...uploadedMaterial, ...uploadedPrevious],
-              syllabusTextInput: normalizedSyllabusText,
-              youtubeUrls,
-            }),
-          });
-
-          if (sourceIndexResponse.ok) {
-            const indexedPayload = (await sourceIndexResponse.json()) as SourceIndexResponse;
-
-            for (const source of indexedPayload.sources) {
-              const upsertResult = await upsertStudySource(user.uid, strategyId, {
-                id: source.id,
-                type: source.type,
-                title: source.title,
-                status: source.status,
-                enabled: source.enabled,
-                fileUrl: source.fileUrl,
-                youtubeUrl: source.youtubeUrl,
-                websiteUrl: source.websiteUrl,
-                videoId: source.videoId,
-                aiGeneratedTranscript: source.aiGeneratedTranscript,
-                transcriptSource: source.transcriptSource,
-                videoLanguage: source.videoLanguage,
-                translatedToEnglish: source.translatedToEnglish,
-                chunkCount: source.chunkCount,
-                errorMessage: source.errorMessage,
-              });
-              if (!upsertResult.success) {
-                console.error("[UploadForm] upsertStudySource failed:", upsertResult.error);
-              }
-            }
-
-            const chunkResult = await replaceIndexedChunks(
-              user.uid,
-              strategyId,
-              indexedPayload.chunks.map((chunk) => ({
-                sourceId: chunk.sourceId,
-                text: chunk.text,
-                sourceType: chunk.sourceType,
-                sourceName: chunk.sourceName,
-                sourceYear: chunk.sourceYear,
-                section: chunk.section,
-              })),
-            );
-            if (!chunkResult.success) {
-              console.error("[UploadForm] replaceIndexedChunks failed:", chunkResult.error);
-            }
-          }
-        } catch {
-          // best-effort indexing; app can fallback to on-demand parsing
-        }
-
-        const fileSignature = `${STUDY_CACHE_SCHEMA_VERSION}:${uploadedSyllabus
-          .concat(uploadedMaterial, uploadedPrevious)
-          .map((file) => file.url)
-          .join("|")}`;
-
-        const topTopics = [...data.strategy.topics]
-          .sort((a, b) => {
-            const scoreA = a.examLikelihoodScore ?? 0;
-            const scoreB = b.examLikelihoodScore ?? 0;
-            if (scoreA !== scoreB) {
-              return scoreB - scoreA;
-            }
-
-            const priorityRank = { high: 3, medium: 2, low: 1 } as const;
-            return priorityRank[b.priority] - priorityRank[a.priority];
-          })
-          .slice(0, 3);
-
-        void Promise.allSettled(
-          topTopics.map(async (topic) => {
-            const authToken = await user.getIdToken();
-            const precomputeResponse = await fetch("/api/study/topic", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${authToken}`,
-              },
-              body: JSON.stringify({
-                topic: topic.title,
-                priority: topic.priority,
-                outlineOnly: false,
-                files: [...uploadedSyllabus, ...uploadedMaterial, ...uploadedPrevious],
-                modelType: "gemini",
-                currentChapter: topic.chapterTitle,
-                examTimeRemaining: `${jobHoursLeft}h`,
-                studyMode: "precompute",
-                examMode: false,
-                userIntent: "precompute top-priority topic summary",
-                userId: user.uid,
-                strategyId,
-              }),
-            });
-
-            if (!precomputeResponse.ok) {
-              return;
-            }
-
-            const precomputed = await precomputeResponse.json();
-            const modelCache = FAST_MODEL;
-            const learnNowSeed = Array.isArray(precomputed?.whatToLearn)
-              ? precomputed.whatToLearn[0]
-              : undefined;
-
-            if (!isFallbackLikeTopicPayload(precomputed)) {
-              await Promise.all([
-                saveStudyTopicCache(user.uid, strategyId, topic.slug, {
-                  signature: fileSignature,
-                  schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
-                  generatedAt: new Date().toISOString(),
-                  content: precomputed,
-                }),
-                saveTopicCacheToSession(user.uid, strategyId, topic.slug, {
-                  signature: fileSignature,
-                  schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
-                  model: modelCache,
-                  content: precomputed,
-                }).then((result) => {
-                  if (!result.success) {
-                    console.error("[UploadForm] saveTopicCacheToSession failed:", result.error);
-                  }
-                }),
-              ]);
-            }
-
-            if (typeof learnNowSeed === "string" && learnNowSeed.trim()) {
-              const learnResponse = await fetch("/api/study/learn-item", {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  Authorization: `Bearer ${authToken}`,
-                },
-                body: JSON.stringify({
-                  topic: topic.title,
-                  item: learnNowSeed,
-                  files: [...uploadedSyllabus, ...uploadedMaterial, ...uploadedPrevious],
-                  modelType: "gemini",
-                  currentChapter: topic.chapterTitle,
-                  examTimeRemaining: `${jobHoursLeft}h`,
-                  studyMode: "precompute",
-                  examMode: false,
-                  userIntent: "precompute learn-now answer",
-                  userId: user.uid,
-                  strategyId,
-                }),
-              });
-
-              if (learnResponse.ok) {
-                const learnNowAnswer = await learnResponse.json();
-                const answerCacheKey = `${topic.slug}:${learnNowSeed}`;
-
-                if (isFallbackLikeLearnPayload(learnNowAnswer)) {
-                  return;
-                }
-
-                const answerResult = await saveStudyAnswerCacheToSession(
-                  user.uid,
-                  strategyId,
-                  answerCacheKey,
-                  {
-                    signature: fileSignature,
-                    schemaVersion: STUDY_CACHE_SCHEMA_VERSION,
-                    model: modelCache,
-                    item: learnNowSeed,
-                    answer: {
-                      conceptExplanation: String(learnNowAnswer.conceptExplanation ?? ""),
-                      example: String(learnNowAnswer.example ?? ""),
-                      examTip: String(learnNowAnswer.examTip ?? ""),
-                      typicalExamQuestion: String(learnNowAnswer.typicalExamQuestion ?? ""),
-                      fullAnswer: String(learnNowAnswer.fullAnswer ?? ""),
-                      confidence:
-                        learnNowAnswer.confidence === "high" ||
-                        learnNowAnswer.confidence === "medium" ||
-                        learnNowAnswer.confidence === "low"
-                          ? learnNowAnswer.confidence
-                          : "low",
-                      citations: Array.isArray(learnNowAnswer.citations)
-                        ? learnNowAnswer.citations.map(
-                            (citation: {
-                              sourceType?: string;
-                              sourceName?: string;
-                              sourceYear?: string;
-                              importanceLevel?: string;
-                            }) => ({
-                              sourceType: String(citation.sourceType ?? "Study Material"),
-                              sourceName: String(citation.sourceName ?? "Uploaded Material"),
-                              sourceYear: citation.sourceYear,
-                              importanceLevel: String(citation.importanceLevel ?? "SUPPORTING"),
-                            }),
-                          )
-                        : [],
-                    },
-                  },
-                );
-                if (!answerResult.success) {
-                  console.error("[UploadForm] saveStudyAnswerCacheToSession failed:", answerResult.error);
-                }
-              }
-            }
-          }),
-        );
-
-        await animateProgressTo(100, 500);
-        setProgressStage("done");
-        clearPersistedStrategyJob();
-
-        const studyModelContext =
-          jobModelType === "custom"
-            ? {
-                modelType: "custom" as const,
-                modelConfig: jobCustomConfig,
-              }
-            : {
-                modelType: "gemini" as const,
-              };
-
-        if (typeof window !== "undefined") {
-          sessionStorage.setItem(`study-model:${strategyId}`, JSON.stringify(studyModelContext));
-        }
-
-        router.push(`/dashboard?id=${strategyId}`);
-      } catch (caughtError) {
-        completedJobIdsRef.current.delete(completedJobId);
-        const message =
-          caughtError instanceof Error ? caughtError.message : "Failed to generate session.";
-        setError(message);
-        setLoading(false);
-      }
-    }
-
-    void finishJob();
-  }, [animateProgressTo, job, user, router]);
-
-  // Handle job failure from hook
-  useEffect(() => {
-    if (jobError) {
-      clearPersistedStrategyJob();
-      jobContextRef.current = null;
-      setError(jobError);
-      setLoading(false);
-      setActiveJobId(null);
-    }
-  }, [jobError]);
-
-  const uploadStep = useMemo(() => {
-    const hasSyllabus = syllabusFiles.length > 0 || syllabusTextInput.trim().length > 0;
-    const hasStudyMaterial = studyMaterialFiles.length > 0;
-    if (!hasSyllabus || !hasStudyMaterial) return 1;
-    if (hoursLeft <= 0) return 2;
-    return 3;
-  }, [syllabusFiles.length, syllabusTextInput, studyMaterialFiles.length, hoursLeft]);
-
-  async function handleGenerateStrategy() {
-    setError(null);
-    setResumeMessage(null);
-    setUploadProgress(0);
-    setProgressStage("idle");
-    setActiveJobId(null);
-    jobContextRef.current = null;
-    clearPersistedStrategyJob();
-
-    const normalizedSyllabusText = syllabusTextInput.trim();
-
-    if ((!syllabusFiles.length && !normalizedSyllabusText) || !studyMaterialFiles.length || !hoursLeft) {
-      setError("Please provide syllabus file(s) or syllabus text, one study material file, and hours left.");
-      return;
-    }
-
-    const invalid = ensureSupportedFiles([...syllabusFiles, ...studyMaterialFiles, ...previousPaperFiles]);
-    if (invalid.length) {
-      setError(`Unsupported format found: ${invalid.join(", ")}. Supported: PDF, DOCX, PPT, PPTX.`);
-      return;
-    }
-
-    if (modelType === "custom") {
-      if (!customConfig.baseUrl || !customConfig.apiKey || !customConfig.modelName) {
-        setError("Please fill all custom model fields.");
-        return;
-      }
-    }
-
-    setLoading(true);
-
+    if (!uid) return;
+    // Strip credentials from the previous storage format on first visit.
     try {
-      if (!user) {
-        throw new Error("You must be signed in to generate a session.");
+      const raw = sessionStorage.getItem(JOB_KEY);
+      if (raw && JSON.parse(raw)?.context) rememberJob(uid, readJob(uid));
+    } catch {
+      // Private browsing may block storage.
+    }
+    let disposed = false;
+    async function loadDefaults(uid: string) {
+      try {
+        const prefs = await getUserPreferences(uid);
+        if (disposed) return;
+        if (Number.isFinite(prefs.defaultHoursLeft) && prefs.defaultHoursLeft > 0) {
+          setHours((current) => current ?? String(prefs.defaultHoursLeft));
+        }
+        setProvider((current) => current ?? (prefs.defaultModelType === "custom" ? "custom" : "gemini"));
+      } catch {
+        // Keep the usable defaults if preferences are unavailable.
       }
+    }
+    void loadDefaults(uid);
+    return () => {
+      disposed = true;
+      active.current?.abort();
+    };
+  }, [uid]);
 
-      setProgressStage("uploading");
-
-      const progressBySection = {
-        syllabus: syllabusFiles.length ? 0 : 100,
-        material: studyMaterialFiles.length ? 0 : 100,
-        previous: previousPaperFiles.length ? 0 : 100,
-      };
-
-      const updateOverallProgress = () => {
-        const total = progressBySection.syllabus + progressBySection.material + progressBySection.previous;
-        const uploadPhaseProgress = Math.round((total / 3) * 0.3);
-        setUploadProgress((current) => Math.max(current, uploadPhaseProgress));
-      };
-
-      const [uploadedSyllabus, uploadedMaterial, uploadedPrevious] = await Promise.all([
-        uploadCollection(syllabusFiles, `users/${user.uid}/syllabus`, "syllabus", (progress) => {
-          progressBySection.syllabus = progress;
-          updateOverallProgress();
-        }),
-        uploadCollection(
-          studyMaterialFiles,
-          `users/${user.uid}/study-material`,
-          "studyMaterial",
-          (progress) => {
-            progressBySection.material = progress;
-            updateOverallProgress();
-          },
-        ),
-        uploadCollection(
-          previousPaperFiles,
-          `users/${user.uid}/previous-papers`,
-          "previousPapers",
-          (progress) => {
-            progressBySection.previous = progress;
-            updateOverallProgress();
-          },
-        ),
-      ]);
-
-      setProgressStage("extracting");
-      await animateProgressTo(45, 500);
-
-      setProgressStage("analyzing");
-      await animateProgressTo(60, 500);
-
-      setProgressStage("strategy");
-      await animateProgressTo(72, 450);
-
-      const clientJobId = `cj_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const token = await user.getIdToken();
-
-      const jobResponse = await fetch("/api/generate-strategy/jobs", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          clientJobId,
-          hoursLeft,
-          syllabusFiles: uploadedSyllabus,
-          syllabusTextInput: normalizedSyllabusText,
-          studyMaterialFiles: uploadedMaterial,
-          previousPaperFiles: uploadedPrevious,
-          modelType,
-          modelConfig: modelType === "custom" ? customConfig : null,
-        }),
-      });
-
-      if (!jobResponse.ok) {
-        const errorData = await jobResponse.json().catch(() => ({ error: "Failed to start session generation" }));
-        throw new Error(errorData.error || "Failed to start session generation");
+  const job = useStrategyJob({
+    jobId: stage === "running" ? pending?.jobId ?? null : null,
+    getIdToken: async () => {
+      if (!user) throw new Error("Sign in to continue.");
+      return user.getIdToken();
+    },
+    onFailed: (message, terminal) => {
+      active.current?.abort();
+      if (terminal && pending?.request && user) {
+        rememberJob(user.uid, null);
+        setPending({ ...pending, jobId: "", request: { ...pending.request, clientJobId: crypto.randomUUID() } });
       }
-
-      const createdJob = (await jobResponse.json()) as CreateStrategyJobApiResponse;
-
-      const jobContext: JobContextData = {
-        clientJobId,
-        uploadedSyllabus,
-        uploadedMaterial,
-        uploadedPrevious,
-        normalizedSyllabusText,
-        hoursLeft,
-        modelType,
-        customConfig,
-        examDate,
-        youtubeUrlsInput,
-      };
-
-      jobContextRef.current = jobContext;
-      persistStrategyJob(createdJob.jobId, user.uid, jobContext);
-
-      setActiveJobId(createdJob.jobId);
-      void triggerStrategyJobRun(createdJob.jobId, jobContext).catch((runError) => {
-        const message = runError instanceof Error ? runError.message : "Unable to start session generation.";
-        setError(message);
-        setLoading(false);
-      });
-    } catch (caughtError) {
-      const message =
-        caughtError instanceof Error ? caughtError.message : "Failed to generate session.";
+      setStage("idle");
       setError(message);
-      setLoading(false);
+    },
+    onComplete: (strategy) => {
+      if (pending?.request) void finish(pending, pending.request, strategy);
+    },
+  });
+
+  if (!user) return null;
+
+  async function headers(): Promise<Record<string, string>> {
+    if (!user) throw new Error("Sign in to continue.");
+    return { "Content-Type": "application/json", Authorization: `Bearer ${await user.getIdToken()}` };
+  }
+
+  async function finish(current: PendingJob, request: StrategyRequest, strategy: StrategyResult) {
+    if (!user) return;
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    const { signal } = controller;
+    const { uid } = user;
+    const { syllabusFiles, studyMaterialFiles, previousPaperFiles, syllabusTextInput, hoursLeft, modelType } = request;
+    const files = [...syllabusFiles, ...studyMaterialFiles, ...previousPaperFiles];
+    const model: StudyModelPayload = modelType === "custom" ? { modelType, modelConfig: config } : { modelType };
+    setStage("saving");
+    setProgress(92);
+    try {
+      const { strategyId, created } = await createStrategy({
+        uid, strategy, hoursLeft, modelType, syllabusFiles, studyMaterialFiles, previousPaperFiles,
+        jobId: current.jobId,
+        subjectName: syllabusFiles[0]?.name.replace(/\.[^.]+$/, "").trim() || strategy.chapters[0]?.chapterTitle || "New session",
+        examDate: current.examDate || null,
+      });
+      if (signal.aborted) return;
+      setStudyModelPayload(strategyId, model);
+      if (created) {
+        setStage("indexing");
+        setProgress(96);
+        try {
+          const response = await fetch("/api/sources/index", {
+            method: "POST",
+            headers: await headers(),
+            body: JSON.stringify({ files, syllabusTextInput, youtubeUrls: current.youtubeUrls }),
+            signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+          });
+          if (!response.ok) throw new Error();
+          const { sources, chunks }: SourceIndexResponse = await response.json();
+          if (signal.aborted) return;
+          const result = await replaceIndexedChunks(uid, strategyId, chunks);
+          if (!result.success) throw new Error();
+          const writes = await Promise.all(sources.map((source) => upsertStudySource(uid, strategyId, source)));
+          if (writes.some((write) => !write.success) || sources.some((source) => source.status === "error")) throw new Error();
+          const enabled = enabledStudyFiles(files, sources);
+          const signature = await getStudySignature(enabled, sources, model);
+          if (signal.aborted) return;
+          void precomputeTopics({
+            uid, strategyId, model, hasSession: true, getAuthHeaders: headers,
+            files: enabled,
+            examTimeRemaining: formatExamTimeRemaining(current.examDate, hoursLeft),
+          }, strategy, signature);
+        } catch {
+          if (signal.aborted) return;
+          toast.warning("Plan saved. Some sources could not be prepared. Check Sources when you open a topic.");
+        }
+      }
+      rememberJob(uid, null);
+      setProgress(100);
+      setStage("done");
+      router.replace(`/dashboard?id=${encodeURIComponent(strategyId)}`);
+    } catch {
+      if (signal.aborted) return;
+      setStage("idle");
+      setError("Could not save the plan. Retry to finish saving without uploading your files again.");
     }
   }
 
-  const isJobRunning = loading || isPolling;
-  const showRetry = Boolean(error && !isJobRunning && activeJobId);
+  async function generate() {
+    if (!user || stage !== "idle") return;
+    setError("");
+    const { uid } = user;
+    const validConfig = isValidModelBaseUrl(config.baseUrl) && config.apiKey.trim() && config.modelName.trim();
+    const configMessage = "Enter an HTTPS provider URL, API key and model name.";
+    if (!pending) {
+      if (!hasSyllabus) return setError("Add a syllabus file or paste your syllabus.");
+      if (syllabusText.trim().length > MAX_TEXT_INPUT_LENGTH) return setError(`Shorten your syllabus to ${MAX_TEXT_INPUT_LENGTH.toLocaleString()} characters.`);
+      if (!materials.length) return setError("Add at least one study material file.");
+      if (!Number.isFinite(hoursLeft) || hoursLeft <= 0) return setError("Enter the hours you have to study.");
+      if (examDate && examDate < today) return setError("Choose today or a future exam date.");
+      if (youtubeUrls.includes("")) return setError("Use a full HTTPS YouTube video link for each video.");
+      if (youtubeUrls.length > MAX_LINKS) return setError(`Add up to ${MAX_LINKS} YouTube videos.`);
+      if (modelType === "custom" && !validConfig) return setError(configMessage);
+    }
+
+    const controller = new AbortController();
+    active.current = controller;
+    const { signal } = controller;
+    let failure = "Could not upload your files. Check your connection and try again.";
+    try {
+      let current = pending;
+      if (!current) {
+        setStage("uploading");
+        setProgress(0);
+        const total = [...syllabusFiles, ...materials, ...papers].reduce((sum, file) => sum + file.size, 0);
+        let transferred = 0;
+        const onBytes = (count: number) => {
+          transferred += count;
+          if (!signal.aborted) setProgress(Math.round((transferred / total) * 30));
+        };
+        const [syllabus, study, previous] = await Promise.all([
+          uploadFiles(syllabusFiles, "syllabus", `users/${uid}/syllabus`, signal, onBytes),
+          uploadFiles(materials, "studyMaterial", `users/${uid}/study-material`, signal, onBytes),
+          uploadFiles(papers, "previousPapers", `users/${uid}/previous-papers`, signal, onBytes),
+        ]);
+        if (signal.aborted) return;
+        current = {
+          jobId: "", examDate, youtubeUrls,
+          request: {
+            clientJobId: crypto.randomUUID(),
+            syllabusFiles: syllabus, studyMaterialFiles: study, previousPaperFiles: previous,
+            syllabusTextInput: syllabusText.trim(), hoursLeft, modelType,
+          },
+        };
+        setPending(current);
+      }
+
+      setStage("starting");
+      setProgress(30);
+      failure = "Could not connect to your session. Check your connection and retry.";
+      const auth = await headers();
+      let request = current.request;
+      if (!request) {
+        const response = await fetch(`/api/generate-strategy/jobs?id=${encodeURIComponent(current.jobId)}&resume=1`, {
+          headers: auth, signal, cache: "no-store",
+        });
+        if (response.status === 404) {
+          rememberJob(uid, null);
+          setPending(null);
+          failure = "Your previous session has expired. Add files to start a new plan.";
+        }
+        if (!response.ok) throw new Error();
+        const { job }: { job: { id: string; request?: StrategyRequest } } = await response.json();
+        if (job.id !== current.jobId || !job.request) throw new Error();
+        request = job.request;
+        current = { ...current, request };
+        setPending(current);
+      }
+      if (request.modelType === "custom" && !validConfig) {
+        setStage("idle");
+        setError("Re-enter your custom model details to resume. KalExam does not save your API key.");
+        return;
+      }
+
+      const modelConfig = request.modelType === "custom" ? config : null;
+      const validation = validateStrategyRequest({ ...request, modelConfig }, uid);
+      if (validation || !request.modelType) {
+        failure = validation ?? "This session cannot be recovered. Start a new plan.";
+        throw new Error();
+      }
+      if (!current.jobId) {
+        const response = await fetch("/api/generate-strategy/jobs", {
+          method: "POST", headers: auth, body: JSON.stringify({ ...request, modelConfig }), signal,
+        });
+        const payload = await response.json();
+        if (!response.ok || typeof payload.jobId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(payload.jobId)) {
+          if (typeof payload.error === "string") failure = payload.error;
+          throw new Error();
+        }
+        current = { ...current, jobId: payload.jobId };
+        setPending(current);
+      }
+      if (signal.aborted) return;
+      rememberJob(uid, current);
+      setStage("running");
+      const run = await fetch("/api/generate-strategy/jobs/run", {
+        method: "POST", headers: auth, signal,
+        body: JSON.stringify({ jobId: current.jobId, request: { modelConfig } }),
+      });
+      if (!run.ok) throw new Error();
+    } catch {
+      if (signal.aborted) return;
+      controller.abort();
+      setStage("idle");
+      setError(failure);
+    }
+  }
+
+  if (stage !== "idle" || pending) {
+    const percent = stage === "running" ? job?.progress ?? 35 : progress;
+    return (
+      <section className={`${glass.panel} mx-auto max-w-xl space-y-5 p-6 sm:mt-12 sm:p-8`}>
+        <div className="flex items-center gap-3 text-orange-400">
+          {stage !== "idle" ? <Loader2 className="motion-safe:animate-spin" /> : <RefreshCw />}
+          <h1 className="text-2xl font-semibold tracking-tight text-white">
+            {stage !== "idle" ? "Creating your plan" : error ? "Continue your session" : "Resume your session?"}
+          </h1>
+        </div>
+        {stage !== "idle" ? (
+          <>
+            <div role="status" className="flex items-center justify-between gap-2 text-sm text-neutral-300">
+              <span>{job ? JOB_LABEL[job.stage] : STAGES[stage]}</span>
+              <span className="tabular-nums">{percent}%</span>
+            </div>
+            <div role="progressbar" aria-label="Study plan generation" aria-valuenow={percent} className="h-2 overflow-hidden rounded-full bg-white/10">
+              <div className="h-full bg-orange-400 motion-safe:transition-[width]" style={{ width: `${percent}%` }} />
+            </div>
+            <p className="text-sm text-neutral-400">
+              {stage === "uploading" ? "Keep this tab open while your files upload." : "Your plan will open automatically when it’s ready."}
+            </p>
+          </>
+        ) : (
+          <form className="space-y-5" onSubmit={(event) => { event.preventDefault(); void generate(); }}>
+            {error ? <p role="alert" className="text-sm text-amber-200">{error}</p> : (
+              <p className="text-sm text-neutral-300">Your files are already uploaded. Pick up where you left off.</p>
+            )}
+            {pending?.request?.modelType === "custom" && (
+              <ModelSwitcher customOnly modelType="custom" customConfig={config} onModelTypeChange={setProvider} onCustomConfigChange={setConfig} />
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" className={primary}>
+                {pending?.jobId ? "Resume session" : "Retry generation"} <ArrowRight />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                className="min-h-11"
+                onClick={() => {
+                  rememberJob(user.uid, null);
+                  setPending(null);
+                  setError("");
+                }}
+              >
+                {materials.length ? "Edit details" : "Start over"}
+              </Button>
+            </div>
+          </form>
+        )}
+      </section>
+    );
+  }
 
   return (
-    <Card className="w-full max-w-2xl bg-white/5 border border-white/10 backdrop-blur-xl shadow-2xl rounded-3xl">
-      <CardHeader>
-        <CardTitle className="text-white text-2xl">Upload & Generate</CardTitle>
-        {/* 3-step UX progress indicator */}
-        <div className="flex items-center gap-1 pt-3">
-          {(
-            [
-              { step: 1, label: "Upload Files" },
-              { step: 2, label: "Configure" },
-              { step: 3, label: "Generate" },
-            ] as const
-          ).flatMap(({ step, label }, idx) => {
-            const pill = (
-              <div
-                key={step}
-                className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-all ${
-                  uploadStep === step
-                    ? "bg-orange-500 text-white shadow-[0_0_12px_rgba(249,115,22,0.3)]"
-                    : uploadStep > step
-                      ? "bg-white/8 text-neutral-300 border border-white/15"
-                      : "bg-white/5 text-neutral-500 border border-white/10"
-                }`}
-              >
-                <span
-                  className={`text-[10px] flex-shrink-0 w-4 h-4 rounded-full flex items-center justify-center ${uploadStep > step ? "bg-white/20" : ""}`}
-                >
-                  {uploadStep > step ? "✓" : step}
-                </span>
-                <span className="hidden sm:inline">{label}</span>
-              </div>
-            );
-            if (idx < 2) {
-              return [
-                pill,
-                <div
-                  key={`line-${step}`}
-                  className={`flex-1 h-px ${uploadStep > step ? "bg-white/30" : "bg-white/10"}`}
-                />,
-              ];
-            }
-            return [pill];
-          })}
-        </div>
-      </CardHeader>
-      <CardContent className="space-y-6">
-        <FileUploadGroup
-          title="Syllabus Files"
-          helperText="Supported: PDF, DOCX, PPT, PPTX"
-          files={syllabusFiles}
-          required
-          onFilesAdd={(files) => setSyllabusFiles((current) => [...current, ...files])}
-          onFileRemove={(index) =>
-            setSyllabusFiles((current) => current.filter((_, itemIndex) => itemIndex !== index))
-          }
-        />
-
-        <div className="space-y-2">
-          <label className="text-sm text-neutral-300 font-medium">Or paste syllabus text (optional)</label>
-          <textarea
-            value={syllabusTextInput}
-            onChange={(event) => setSyllabusTextInput(event.target.value)}
-            placeholder="Paste chapter list / syllabus outline here..."
-            rows={5}
-            className="w-full rounded-2xl border border-white/10 bg-black/30 px-3 py-3 text-sm text-white outline-none transition focus:border-white/30 placeholder:text-neutral-500"
-          />
-          <p className="text-xs text-neutral-400">
-            Use this if you do not have a syllabus file. You can also combine both for better extraction.
-          </p>
-        </div>
-
-        <FileUploadGroup
-          title="Study Material Files"
-          helperText="Supported: PDF, DOCX, PPT, PPTX"
-          files={studyMaterialFiles}
-          required
-          onFilesAdd={(files) => setStudyMaterialFiles((current) => [...current, ...files])}
-          onFileRemove={(index) =>
-            setStudyMaterialFiles((current) =>
-              current.filter((_, itemIndex) => itemIndex !== index)
-            )
-          }
-        />
-
-        <FileUploadGroup
-          title="Previous Year Papers (Optional)"
-          helperText="Supported: PDF, DOCX, PPT, PPTX"
-          files={previousPaperFiles}
-          onFilesAdd={(files) => setPreviousPaperFiles((current) => [...current, ...files])}
-          onFileRemove={(index) =>
-            setPreviousPaperFiles((current) =>
-              current.filter((_, itemIndex) => itemIndex !== index)
-            )
-          }
-        />
-
-        <div className="space-y-2">
-          <label className="text-sm text-neutral-300 font-medium">Hours left before exam</label>
-          <input
-            type="number"
-            min={1}
-            value={hoursLeft}
-            onChange={(event) => setHoursLeft(Number(event.target.value))}
-            className="h-11 w-full rounded-2xl border border-white/10 bg-black/30 px-3 text-sm text-white outline-none transition focus:border-white/30"
-          />
-        </div>
-
-        <div className="space-y-2">
-          <label className="text-sm text-neutral-300 font-medium">Exam date (optional)</label>
-          <input
-            type="date"
-            value={examDate}
-            onChange={(event) => setExamDate(event.target.value)}
-            className="h-11 w-full rounded-2xl border border-white/10 bg-black/30 px-3 text-sm text-white outline-none transition focus:border-white/30"
-          />
-        </div>
-
-        <div className="space-y-2">
-          <label className="text-sm text-neutral-300 font-medium">YouTube links (optional)</label>
-          <textarea
-            value={youtubeUrlsInput}
-            onChange={(event) => setYoutubeUrlsInput(event.target.value)}
-            placeholder="Paste one YouTube URL per line"
-            rows={3}
-            className="w-full rounded-2xl border border-white/10 bg-black/30 px-3 py-3 text-sm text-white outline-none transition focus:border-white/30 placeholder:text-neutral-500"
-          />
-          <p className="text-xs text-neutral-400">Videos with captions will be added as study context automatically.</p>
-        </div>
-
-        <ModelSwitcher
-          modelType={modelType}
-          customConfig={customConfig}
-          onModelTypeChange={setModelType}
-          onCustomConfigChange={setCustomConfig}
-        />
-
-        {error ? <p className="text-sm text-red-300">{error}</p> : null}
-        {resumeMessage && !error ? <p className="text-sm text-emerald-300">{resumeMessage}</p> : null}
-
-        {isJobRunning ? (
-          <div className="space-y-2">
-            <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden relative">
-              <div
-                className="h-full bg-orange-500 transition-all duration-300"
-                style={{ width: `${uploadProgress}%` }}
-              />
-              <div className="absolute inset-0 -translate-x-full animate-[shimmer_1.4s_infinite] bg-gradient-to-r from-transparent via-white/20 to-transparent" />
-            </div>
-            <p className="text-xs text-neutral-400">
-              {STAGE_LABELS[progressStage]} {uploadProgress}%
+    <>
+      <h1 className="text-[2rem] leading-tight font-semibold tracking-tight sm:text-4xl">New study plan</h1>
+      <p className="mt-2 text-sm text-neutral-400 sm:text-base">Match your syllabus to your notes and prioritize topics for the time you have.</p>
+      <form
+        className="mt-7 grid items-start gap-5 lg:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] lg:gap-6"
+        onChange={() => setError("")}
+        onSubmit={(event) => { event.preventDefault(); void generate(); }}
+      >
+        <section className={`${glass.panel} min-w-0 divide-y divide-white/10 px-5 sm:px-6`}>
+          <div className="py-5">
+            <h2 className="flex items-center gap-2 text-lg font-semibold"><Files className="size-5 text-orange-400" /> Study sources</h2>
+            <p className="mt-1.5 text-sm text-neutral-400">
+              PDF, DOCX, PPT or PPTX · {MAX_FILE_BYTES / 1024 ** 2} MB per file · {MAX_FILES_PER_CATEGORY} files per section
             </p>
           </div>
-        ) : null}
 
-        {showRetry ? (
-          <Button
-            type="button"
-            size="lg"
-            onClick={() => {
-              setError(null);
-              setActiveJobId(null);
-              void handleGenerateStrategy();
-            }}
-            className="w-full rounded-2xl bg-orange-500 hover:bg-orange-400 text-white py-6 font-medium shadow-[0_0_20px_rgba(249,115,22,0.25)] hover:shadow-[0_0_30px_rgba(249,115,22,0.45)] transition-all"
-          >
-            Retry Generation
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            size="lg"
-            disabled={isJobRunning}
-            onClick={handleGenerateStrategy}
-            className="w-full rounded-2xl bg-orange-500 hover:bg-orange-400 text-white py-6 font-medium shadow-[0_0_20px_rgba(249,115,22,0.25)] hover:shadow-[0_0_30px_rgba(249,115,22,0.45)] transition-all"
-          >
-            {isJobRunning ? "Uploading & Generating..." : "Generate Session"}
-          </Button>
-        )}
-      </CardContent>
-    </Card>
+          <div className="space-y-3 py-5">
+            <h3 className="font-medium">Syllabus</h3>
+            <FileUploadGroup
+              title="Syllabus files"
+              helperText="Course outline or list of chapters"
+              files={syllabusFiles}
+              onChange={(files) => { setSyllabusFiles(files); setError(""); }}
+            />
+            <details className="group">
+              <summary className="flex min-h-9 cursor-pointer list-none items-center gap-1.5 text-sm text-neutral-300 hover:text-white">
+                <ChevronDown className="size-4 group-open:rotate-180" />
+                {syllabusText.trim() ? "Edit syllabus text" : "Or paste your syllabus"}
+              </summary>
+              <textarea
+                aria-label="Syllabus text"
+                value={syllabusText}
+                onChange={(event) => setSyllabusText(event.target.value)}
+                placeholder="Paste your chapters, units or syllabus outline…"
+                rows={4}
+                className={field}
+              />
+              <p className={syllabusText.trim().length > MAX_TEXT_INPUT_LENGTH ? "text-xs text-red-300" : "text-xs text-neutral-400"}>
+                {syllabusText.trim().length.toLocaleString()} / {MAX_TEXT_INPUT_LENGTH.toLocaleString()} characters
+              </p>
+            </details>
+          </div>
+
+          <div className="space-y-3 py-5">
+            <h3 className="font-medium">Study material</h3>
+            <FileUploadGroup
+              title="Study material files"
+              helperText="Add at least one set of notes, slides or textbook chapters"
+              files={materials}
+              onChange={(files) => { setMaterials(files); setError(""); }}
+            />
+          </div>
+
+          <details className="group py-4">
+            <summary className="flex min-h-10 cursor-pointer list-none items-center justify-between gap-2 hover:text-orange-300">
+              <span className="font-medium">Past papers &amp; YouTube</span>
+              <span className="flex items-center gap-2 text-xs text-neutral-400">
+                {papers.length || links.trim() ? `${papers.length + youtubeUrls.filter(Boolean).length} added` : "Optional"}
+                <ChevronDown className="size-4 group-open:rotate-180" />
+              </span>
+            </summary>
+            <div className="mt-3 space-y-5 pb-2">
+              <FileUploadGroup title="Past exam papers" helperText="Past exam papers or question banks" files={papers} onChange={setPapers} />
+              <div className="space-y-2">
+                <label htmlFor="videos" className="block text-sm font-medium">YouTube videos</label>
+                <textarea
+                  id="videos"
+                  value={links}
+                  onChange={(event) => setLinks(event.target.value)}
+                  placeholder="Paste one video link per line"
+                  rows={3}
+                  className={field}
+                />
+                <p className="text-xs text-neutral-400">Add up to {MAX_LINKS} videos for study sessions. Video processing may use Gemini, even with a custom model.</p>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <section className={`${glass.panel} min-w-0 space-y-5 p-5 sm:p-6`}>
+          <h2 className="flex items-center gap-2 text-lg font-semibold"><Clock3 className="size-5 text-orange-400" /> Plan settings</h2>
+          <div className="space-y-2">
+            <label htmlFor="hours" className="block text-sm font-medium">Hours available to study</label>
+            <input
+              id="hours"
+              type="number"
+              step="any"
+              required
+              min="0"
+              value={hours ?? "6"}
+              onChange={(event) => setHours(event.target.value)}
+              className={field}
+            />
+          </div>
+          <div className="min-w-0 space-y-2">
+            <label htmlFor="exam-date" className="block text-sm font-medium">Exam date <span className="font-normal text-neutral-400">(optional)</span></label>
+            <input
+              id="exam-date"
+              type="date"
+              min={today}
+              value={examDate}
+              onChange={(event) => setExamDate(event.target.value)}
+              className={field}
+            />
+          </div>
+          <ModelSwitcher
+            modelType={modelType}
+            customConfig={config}
+            onModelTypeChange={(value) => { setProvider(value); setError(""); }}
+            onCustomConfigChange={setConfig}
+          />
+
+          <div className="space-y-4 border-t border-white/10 pt-5">
+            <ul className="space-y-2 text-sm text-neutral-300" aria-live="polite">
+              {[
+                { ready: hasSyllabus, label: hasSyllabus ? "Syllabus added" : "Add a syllabus file or text" },
+                { ready: materials.length > 0, label: materials.length ? `${materials.length} study file${materials.length === 1 ? "" : "s"} added` : "Add study material" },
+              ].map(({ ready, label }) => (
+                <li key={label} className="flex items-center gap-2">
+                  {ready ? <CheckCircle2 className="size-4 text-orange-400" /> : <Circle className="size-4 text-neutral-500" />}
+                  {label}
+                </li>
+              ))}
+            </ul>
+            {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+            <Button type="submit" className={`${primary} w-full`}>Generate study plan <ArrowRight /></Button>
+          </div>
+        </section>
+      </form>
+    </>
   );
 }

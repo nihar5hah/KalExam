@@ -1,11 +1,10 @@
-import { GeminiGenerationOptions, ModelConfig } from "@/lib/ai/types";
-import { generateWithCustomProvider } from "@/lib/ai/providers/custom";
-import { generateWithCustomProviderStream } from "@/lib/ai/providers/custom";
-import { generateWithGeminiModelStreamWithOptions } from "@/lib/ai/providers/gemini";
-import { generateWithGeminiModelWithOptions } from "@/lib/ai/providers/gemini";
+import { FAST_MODEL, type GeminiGenerationOptions, type ModelConfig } from "@/lib/ai/types";
+import { isValidCustomModel } from "@/lib/server/strategy-request-validation";
+import { generateWithCustomProvider, generateWithCustomProviderStream } from "@/lib/ai/providers/custom";
+import { generateWithGeminiModelStreamWithOptions, generateWithGeminiModelWithOptions } from "@/lib/ai/providers/gemini";
 
 export const SMART_MODEL = "gemini-3.1-pro-preview";
-export const FAST_MODEL = "gemini-3.1-flash-lite-preview";
+export { FAST_MODEL };
 
 export type AiTaskType =
   | "strategy_generation"
@@ -336,10 +335,12 @@ export async function generateWithModelRouterStream(
   const primaryModel = routeModel(input.taskType, input.complexityScore);
   const primaryThinking = getThinkingLevel(input.taskType, input.complexityScore);
 
+  let started = false;
   try {
-    const text = await runWithModelStream(input.prompt, input.modelConfig, primaryModel, onDelta, {
-      thinkingLevel: primaryThinking,
-    });
+    const text = await runWithModelStream(input.prompt, input.modelConfig, primaryModel, (chunk) => {
+      started = true;
+      onDelta(chunk);
+    }, { thinkingLevel: primaryThinking });
     return {
       text,
       meta: {
@@ -350,6 +351,8 @@ export async function generateWithModelRouterStream(
       },
     };
   } catch (error) {
+    // Restarting after a delta would append a second answer to the first.
+    if (started) throw error;
     const primaryErrorCode = classifyProviderError(error);
     if (primaryModel === SMART_MODEL) {
       throw new ModelRouterGenerationError(
@@ -376,23 +379,12 @@ export async function generateWithModelRouterStream(
 
 export function resolveModelConfig(selection: RouteModelSelectionInput): ModelConfig {
   if (selection.modelType === "custom") {
-    if (
-      !selection.modelConfig?.baseUrl ||
-      !selection.modelConfig?.apiKey ||
-      !selection.modelConfig?.modelName
-    ) {
-      throw new Error("Missing custom model configuration");
-    }
-
-    return {
-      modelType: "custom",
-      config: {
-        baseUrl: selection.modelConfig.baseUrl,
-        apiKey: selection.modelConfig.apiKey,
-        modelName: selection.modelConfig.modelName,
-      },
-    };
+    if (!isValidCustomModel(selection.modelConfig)) throw new Error("Missing custom model configuration");
+    return { modelType: "custom", config: selection.modelConfig };
   }
 
+  if (selection.modelType !== undefined && selection.modelType !== "gemini") {
+    throw new Error("Unsupported model type");
+  }
   return { modelType: "gemini" };
 }

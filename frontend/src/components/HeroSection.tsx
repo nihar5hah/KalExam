@@ -1,60 +1,112 @@
 "use client";
 
 import Link from "next/link";
-import { motion, Variants } from "framer-motion";
-import { ChevronRight } from "lucide-react";
+import { useState } from "react";
+import {
+  ArrowDown,
+  ArrowRight,
+  ChevronDown,
+  Clock3,
+} from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
+import glass from "@/app/glass.module.css";
 import { Button } from "@/components/ui/button";
+import styles from "@/components/SamplePlan.module.css";
 
-type HeroSectionProps = {
-  fadeIn: Variants;
-};
+const sample = [
+  ["Trees and traversal", "Trace preorder, inorder and postorder on the same binary tree.", 36],
+  ["Graph algorithms", "Compare breadth-first and depth-first search on a small graph.", 30],
+  ["Sorting", "Practise a merge sort and explain its time complexity.", 24],
+  ["Stacks and queues", "Work through one past question for each data structure.", 20],
+  ["Quick quiz", "Close your notes. Explain the hardest topic from memory.", 10],
+] as const;
 
-export function HeroSection({ fadeIn }: HeroSectionProps) {
+const hourOptions = [1, 2, 4];
+
+function SamplePlan() {
+  const [hours, setHours] = useState(2);
+
   return (
-    <motion.section
-      initial="hidden"
-      animate="visible"
-      variants={fadeIn}
-      className="flex flex-col items-center text-center space-y-8"
+    <section
+      id="sample"
+      aria-labelledby="sample-title"
+      className={`${styles.widget} mx-auto w-full max-w-[30rem] scroll-mt-14`}
+      onPointerMove={(event) => {
+        if (event.pointerType !== "mouse" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+        const { left, top } = event.currentTarget.getBoundingClientRect();
+        event.currentTarget.style.setProperty("--glint-x", `${event.clientX - left}px`);
+        event.currentTarget.style.setProperty("--glint-y", `${event.clientY - top}px`);
+      }}
+      onPointerLeave={({ currentTarget }) => {
+        currentTarget.style.removeProperty("--glint-x");
+        currentTarget.style.removeProperty("--glint-y");
+      }}
     >
-      <Badge
-        variant="outline"
-        className="px-4 py-1.5 rounded-full border-white/10 bg-white/5 backdrop-blur-md text-sm text-neutral-400"
-      >
-        ✨ Now supports PPT & multiple files
-      </Badge>
-
-      <h1 className="text-6xl md:text-8xl font-bold tracking-tight bg-clip-text text-transparent bg-gradient-to-b from-white via-neutral-200 to-neutral-500 pb-4 px-4 leading-tight">
-        Exam kal hai?
-        <br />
-        We got you.
-      </h1>
-
-      <p className="text-lg md:text-xl text-neutral-400 max-w-2xl font-light tracking-wide -mt-4">
-        Upload your syllabus, notes, and past papers. Get a personalized exam session.
-      </p>
-
-      <div className="flex flex-col sm:flex-row gap-4 pt-6">
-        <Button
-          asChild
-          size="lg"
-          className="rounded-full bg-orange-500 hover:bg-orange-400 text-white px-8 py-6 text-base font-medium transition-all shadow-[0_0_30px_rgba(249,115,22,0.3)] hover:shadow-[0_0_40px_rgba(249,115,22,0.5)]"
-        >
-          <Link href="/upload">
-            Start Preparing <ChevronRight className="ml-2 w-4 h-4" />
-          </Link>
-        </Button>
-        <Button
-          asChild
-          size="lg"
-          variant="outline"
-          className="rounded-full border-white/15 bg-white/5 backdrop-blur-lg hover:bg-white/8 text-neutral-300 px-8 py-6 text-base font-medium transition-all"
-        >
-          <a href="#how-it-works">See how it works</a>
-        </Button>
+      <div className={styles.head}>
+        <p className={styles.eyebrow}>
+          Sample study plan
+          <span className={styles.total} aria-live="polite"><Clock3 aria-hidden size={14} />{hours * 60} min</span>
+        </p>
+        <h2 id="sample-title" className={styles.title}>Data structures</h2>
+        <div className={styles.timeRow}>
+          <span id="sample-time">Time available</span>
+          <div role="radiogroup" aria-labelledby="sample-time" className={styles.picker}>
+            <span aria-hidden className={styles.thumb} style={{ "--i": hourOptions.indexOf(hours) } as React.CSSProperties} />
+            {hourOptions.map((value) => (
+              <label key={value} className={styles.option}>
+                <input type="radio" name="sample-hours" checked={hours === value} onChange={() => setHours(value)}
+                  value={value} aria-label={value === 1 ? "1 hour" : `${value} hours`} />
+                <span aria-hidden>{value}h</span>
+              </label>
+            ))}
+          </div>
+        </div>
       </div>
-    </motion.section>
+      <div aria-hidden className={styles.bar}>
+        {sample.map(([title, , minutes], index) => (
+          <span key={title} className={styles.seg} style={{ flex: minutes, "--i": index } as React.CSSProperties} />
+        ))}
+      </div>
+      <div className={styles.tray}>
+        {sample.map(([title, detail, minutes], index) => (
+          <details className={styles.topic} name="sample-topic" key={title}>
+            <summary className={styles.summary}>
+              <span aria-hidden className={styles.dot} style={{ "--i": index } as React.CSSProperties} />
+              <span className={styles.name}>{title}</span>
+              <span className={styles.minutes}>
+                <span key={hours} className={styles.num}>{minutes * hours / 2}</span>min
+              </span>
+              <ChevronDown aria-hidden className={styles.chevron} />
+            </summary>
+            <p className={styles.detail}>{detail}</p>
+          </details>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+export function HeroSection(): React.JSX.Element {
+  return (
+    <div className="grid items-start gap-12 px-1 pt-14 pb-9 sm:gap-16 sm:pt-20 lg:grid-cols-[1.13fr_1fr] lg:gap-10 lg:px-5 lg:pt-24 lg:pb-24 xl:pt-28">
+      <div className="text-center lg:pt-14 lg:text-left">
+        <h1 className={glass.headline}>
+          Exam kal hai?<br />
+          <span>We got you.</span>
+        </h1>
+        <p className="mx-auto mt-6 max-w-[27rem] text-base leading-[1.5] text-balance text-white/80 sm:text-xl lg:mx-0 lg:text-pretty">
+          Upload your syllabus and notes. Get a study plan for the hours you have left.
+        </p>
+        <div className="mt-8 flex flex-wrap items-center justify-center gap-3 max-[360px]:gap-2 lg:justify-start">
+          <Button asChild className={`${glass.primary} h-12 rounded-full font-semibold has-[>svg]:px-4 max-[360px]:has-[>svg]:px-3 sm:h-[3.25rem] sm:text-base sm:has-[>svg]:px-6`}>
+            <Link href="/auth?mode=signup&next=/upload">Build my plan <ArrowRight /></Link>
+          </Button>
+          <a href="#how-it-works" className={`${glass.glass} ${glass.secondary} inline-flex h-12 items-center gap-2 rounded-full px-4 text-sm font-medium max-[360px]:px-3 sm:h-[3.25rem] sm:px-6 sm:text-base`}>
+            How it works <ArrowDown className="size-4" />
+          </a>
+        </div>
+      </div>
+      <SamplePlan />
+    </div>
   );
 }

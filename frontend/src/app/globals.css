@@ -143,10 +143,30 @@ html {
 /* Prevent rubber-band overscroll flash on iOS */
 body {
   overscroll-behavior: none;
+  font-family: var(--font-sans);
+  background: #090909;
 }
 
 @keyframes shimmer {
   100% {
     transform: translateX(200%);
+  }
+}
+
+::selection { background: #fb923c55; color: white; }
+button:enabled, summary { cursor: pointer; }
+summary::-webkit-details-marker { display: none; }
+:focus-visible { outline: 2px solid var(--color-orange-400); outline-offset: 3px; }
+:where(input, textarea, select) { accent-color: var(--color-orange-400); }
+@media (max-width: 640px) {
+  input:not([type=range]), textarea, select { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
   }
 }

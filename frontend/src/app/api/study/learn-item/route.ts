@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
 
-import { UploadedFile } from "@/lib/ai/types";
+import type { UploadedFile } from "@/lib/ai/types";
 import { resolveModelConfig } from "@/lib/ai/modelRouter";
+import { streamStudyResponse } from "@/lib/server/study-stream";
+import { validateStudyContext } from "@/lib/server/strategy-request-validation";
 import { RequestAuthError, getAuthenticatedUid } from "@/lib/server/auth";
-import { buildLearnItemContent } from "@/lib/study/rag";
-import { buildLearnItemContentStream } from "@/lib/study/rag";
+import { buildLearnItemContent, buildLearnItemContentStream } from "@/lib/study/rag";
 
 export const runtime = "nodejs";
 
@@ -28,25 +29,6 @@ type LearnItemRequest = {
   strategyId?: string;
 };
 
-function createSseResponse(stream: ReadableStream<Uint8Array>): Response {
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    },
-  });
-}
-
-function enqueueSseEvent(
-  controller: ReadableStreamDefaultController<Uint8Array>,
-  encoder: TextEncoder,
-  payload: Record<string, unknown>,
-) {
-  controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-}
-
 export async function POST(request: Request) {
   try {
     const authenticatedUid = await getAuthenticatedUid(request);
@@ -66,75 +48,34 @@ export async function POST(request: Request) {
     }
 
     const files = body.files ?? [];
-    if (!files.length) {
-      return NextResponse.json({ error: "Missing uploaded files context" }, { status: 400 });
+    const contextError = validateStudyContext(files, authenticatedUid, body.strategyId);
+    if (contextError) {
+      return NextResponse.json({ error: contextError }, { status: 400 });
     }
 
     const modelConfig = resolveModelConfig(body);
-    if (!body.stream) {
-      const content = await buildLearnItemContent(files, body.topic, body.item, modelConfig, {
-        currentChapter: body.currentChapter,
-        examTimeRemaining: body.examTimeRemaining,
-        studyMode: body.studyMode,
-        examMode: body.examMode,
-        userIntent: body.userIntent,
-        userId: authenticatedUid,
-        strategyId: body.strategyId,
-        debugRetrieval,
-      });
+    const { topic, item } = body;
+    const context = {
+      currentChapter: body.currentChapter,
+      examTimeRemaining: body.examTimeRemaining,
+      studyMode: body.studyMode,
+      examMode: body.examMode,
+      userIntent: body.userIntent,
+      userId: authenticatedUid,
+      strategyId: body.strategyId,
+      debugRetrieval,
+    };
 
-      return NextResponse.json(content);
+    if (body.stream) {
+      return streamStudyResponse((send) =>
+        buildLearnItemContentStream(files, topic, item, modelConfig, context, send),
+      );
     }
-
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        const encoder = new TextEncoder();
-
-        try {
-          enqueueSseEvent(controller, encoder, { type: "started" });
-
-          const content = await buildLearnItemContentStream(
-            files,
-            body.topic!,
-            body.item!,
-            modelConfig,
-            {
-              currentChapter: body.currentChapter,
-              examTimeRemaining: body.examTimeRemaining,
-              studyMode: body.studyMode,
-              examMode: body.examMode,
-              userIntent: body.userIntent,
-              userId: authenticatedUid,
-              strategyId: body.strategyId,
-              debugRetrieval,
-            },
-            (chunk) => {
-              enqueueSseEvent(controller, encoder, { type: "delta", chunk });
-            },
-          );
-
-          enqueueSseEvent(controller, encoder, {
-            type: "done",
-            payload: content,
-          });
-        } catch (streamError) {
-          console.error("[api/study/learn-item] Stream error:", streamError);
-          enqueueSseEvent(controller, encoder, {
-            type: "error",
-            message: "Unable to generate this learning block.",
-          });
-        } finally {
-          controller.close();
-        }
-      },
-    });
-
-    return createSseResponse(stream);
+    return NextResponse.json(await buildLearnItemContent(files, topic, item, modelConfig, context));
   } catch (error) {
     if (error instanceof RequestAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
-    console.error("[api/study/learn-item] Unhandled error:", error);
     return NextResponse.json({ error: "Invalid request" }, { status: 400 });
   }
 }

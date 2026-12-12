@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1600 940" preserveAspectRatio="none">
+  <defs>
+    <radialGradient id="sky" cx="84%" cy="39%" r="83%">
+      <stop stop-color="#eb5c16"/>
+      <stop offset=".25" stop-color="#98311b"/>
+      <stop offset=".58" stop-color="#371615"/>
+      <stop offset=".84" stop-color="#130e10"/>
+      <stop offset="1" stop-color="#09090b"/>
+    </radialGradient>
+    <linearGradient id="flare" x1="850" y1="137" x2="1275" y2="616" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#401411" stop-opacity="0"/>
+      <stop offset=".48" stop-color="#f55414" stop-opacity=".62"/>
+      <stop offset=".72" stop-color="#ffbd77"/>
+      <stop offset=".82" stop-color="#ff7f2e"/>
+      <stop offset="1" stop-color="#9f2914"/>
+    </linearGradient>
+    <linearGradient id="iris" x1="1150" y1="385" x2="1417" y2="673" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ff8134"/>
+      <stop offset=".18" stop-color="#df4011"/>
+      <stop offset=".5" stop-color="#aa1f18"/>
+      <stop offset=".88" stop-color="#360e14"/>
+      <stop offset="1" stop-color="#130b11"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="830" y1="519" x2="960" y2="842" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#250f13"/>
+      <stop offset=".2" stop-color="#942719"/>
+      <stop offset=".44" stop-color="#ff6b19"/>
+      <stop offset=".6" stop-color="#ffb451"/>
+      <stop offset=".75" stop-color="#ff6614"/>
+      <stop offset="1" stop-color="#7d180b"/>
+    </linearGradient>
+    <linearGradient id="shadow" x1="0" y1=".18" x2=".09" y2=".89">
+      <stop stop-color="#190f17" stop-opacity=".15"/>
+      <stop offset=".53" stop-color="#321214" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#0a090b"/>
+    </linearGradient>
+    <linearGradient id="rim">
+      <stop stop-color="#f7470a" stop-opacity="0"/>
+      <stop offset=".38" stop-color="#ff8135" stop-opacity=".6"/>
+      <stop offset=".65" stop-color="#fff6d2"/>
+      <stop offset=".78" stop-color="#ff9c50"/>
+      <stop offset="1" stop-color="#ffeaaf" stop-opacity=".1"/>
+    </linearGradient>
+    <radialGradient id="shade" cx="12%" cy="31%" r="72%">
+      <stop stop-color="#08090d" stop-opacity=".95"/>
+      <stop offset=".34" stop-color="#0a080b" stop-opacity=".85"/>
+      <stop offset=".85" stop-color="#180c09" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="diffuse" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="36"/>
+    </filter>
+    <filter id="light" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <path id="crest" d="M-100 725C609 960 644 627 1037 412S1455 232 1553-72"/>
+    <path id="wave" d="M-120 638C433 625 658 969 1171 559S1486 131 1750 112"/>
+    <path id="edge" d="M-60 591C486 805 647 897 1130 660S1435 303 1718 302"/>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h1600v940H0z"/>
+  <path fill="url(#flare)" filter="url(#diffuse)" d="M470 720C908 150 1340 322 1525-110H1750V900H450Z"/>
+  <use xlink:href="#crest" stroke="#ff8a32" stroke-width="125" fill="none" filter="url(#diffuse)"/>
+  <path d="M-100 725C609 960 644 627 1037 412S1455 232 1553-72H1800V980H-100Z" fill="url(#iris)"/>
+  <use xlink:href="#crest" stroke="url(#rim)" stroke-width="27" fill="none" filter="url(#light)"/>
+  <use xlink:href="#crest" stroke="url(#rim)" stroke-width="2" fill="none"/>
+  <use xlink:href="#wave" stroke="#ff5814" stroke-width="109" fill="none" filter="url(#diffuse)"/>
+  <path d="M-120 638C433 625 658 969 1171 559S1486 131 1750 112V1000H-120Z" fill="url(#fold)"/>
+  <use xlink:href="#wave" stroke="url(#rim)" stroke-width="19" fill="none" filter="url(#light)"/>
+  <use xlink:href="#wave" stroke="url(#rim)" stroke-width="2" fill="none"/>
+  <path d="M-60 591C486 805 647 897 1130 660S1435 303 1718 302V1000H-60Z" fill="url(#shadow)"/>
+  <use xlink:href="#edge" stroke="url(#rim)" stroke-width="6" fill="none" filter="url(#light)"/>
+  <path fill="url(#shade)" d="M0 0h1600v940H0z"/>
+</svg>

@@ -1,598 +1,280 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useEffect, useState } from "react";
 import {
   EmailAuthProvider,
   reauthenticateWithCredential,
+  reauthenticateWithPopup,
+  signOut,
   updatePassword,
   updateProfile,
-  deleteUser,
+  type User,
 } from "firebase/auth";
 import {
-  collection,
-  getDocs,
-  writeBatch,
-  doc,
-} from "firebase/firestore";
+  Eye,
+  EyeOff,
+  LockKeyhole,
+  SlidersHorizontal,
+  Trash2,
+  UserRound,
+} from "lucide-react";
 import { toast } from "sonner";
-import { User, Mail, Shield, Trash2, Loader2, Save, Eye, EyeOff } from "lucide-react";
 
+import glass from "@/app/glass.module.css";
 import { useAuth } from "@/components/AuthProvider";
-import { RequireAuth } from "@/components/RequireAuth";
 import { AuthenticatedNavBar } from "@/components/AuthenticatedNavBar";
+import { clearStudyModels } from "@/components/hooks/study-types";
+import { RequireAuth } from "@/components/RequireAuth";
+import { getInitials } from "@/components/UserMenu";
 import { Button } from "@/components/ui/button";
-import { getFirebaseDb } from "@/lib/firebase";
-import { getUserPreferences, setUserPreferences, UserPreferences } from "@/lib/firestore/user-preferences";
+import { getFirebaseAuth, getGoogleProvider } from "@/lib/firebase";
+import { getUserPreferences, setUserPreferences, type UserPreferences } from "@/lib/firestore/user-preferences";
 
-// ─── Tab types ────────────────────────────────────────────────────────────────
-type Tab = "profile" | "preferences" | "security" | "danger";
+const tabs = [
+  ["Profile", UserRound],
+  ["Study defaults", SlidersHorizontal],
+  ["Password", LockKeyhole],
+  ["Delete data", Trash2],
+] as const;
+type Tab = typeof tabs[number][0];
+const primary = `${glass.primary} min-h-11 rounded-full px-5 font-semibold`;
+const field = "mt-2 h-11 w-full rounded-xl border border-white/15 bg-black/30 px-3 text-white";
 
-const TABS: { id: Tab; label: string; icon: React.ElementType }[] = [
-  { id: "profile", label: "Profile", icon: User },
-  { id: "preferences", label: "Preferences", icon: Mail },
-  { id: "security", label: "Security", icon: Shield },
-  { id: "danger", label: "Danger Zone", icon: Trash2 },
-];
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-function getInitials(name: string | null | undefined, email: string | null | undefined) {
-  if (name && name.trim()) {
-    return name
-      .trim()
-      .split(" ")
-      .map((p) => p[0])
-      .join("")
-      .toUpperCase()
-      .slice(0, 2);
-  }
-  if (email) return email[0].toUpperCase();
-  return "?";
-}
-
-// ─── Profile Tab ─────────────────────────────────────────────────────────────
-function ProfileTab() {
-  const { user } = useAuth();
-  const [displayName, setDisplayName] = useState(user?.displayName ?? "");
+function Profile({ user }: { user: User }) {
+  const [name, setName] = useState(user.displayName ?? "");
   const [saving, setSaving] = useState(false);
-
-  const hasGoogle = user?.providerData.some((p) => p.providerId === "google.com");
-  const hasEmail = user?.providerData.some((p) => p.providerId === "password");
-
-  async function handleSave() {
-    if (!user) return;
+  async function save() {
     setSaving(true);
     try {
-      await updateProfile(user, { displayName: displayName.trim() || null });
-      toast.success("Display name updated");
+      await updateProfile(user, { displayName: name.trim() || null });
+      setName(user.displayName ?? "");
+      toast.success("Profile updated");
     } catch {
-      toast.error("Failed to update display name");
+      toast.error("Couldn’t update your profile. Try again.");
     } finally {
       setSaving(false);
     }
   }
-
   return (
-    <div className="space-y-6">
-      {/* Avatar */}
+    <form onSubmit={(e) => { e.preventDefault(); void save(); }} className="space-y-6">
       <div className="flex items-center gap-4">
-        {user?.photoURL ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={user.photoURL}
-            alt="Avatar"
-            className="w-16 h-16 rounded-full object-cover ring-2 ring-white/10"
-          />
-        ) : (
-          <div className="w-16 h-16 rounded-full bg-orange-500/30 flex items-center justify-center text-xl font-bold text-orange-200">
-            {getInitials(user?.displayName, user?.email)}
-          </div>
-        )}
-        <div>
-          <p className="font-medium text-white">{user?.displayName ?? "(no name set)"}</p>
-          <p className="text-xs text-neutral-500">{user?.email}</p>
+        <div className="grid size-14 shrink-0 place-items-center overflow-hidden rounded-full bg-orange-400/15 text-xl font-semibold text-orange-200">
+          {user.photoURL ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img className="size-full object-cover" alt="" referrerPolicy="no-referrer" src={user.photoURL} />
+          ) : getInitials(user.displayName, user.email)}
+        </div>
+        <div className="min-w-0">
+          <p className="truncate font-medium">{user.displayName || "Student"}</p>
+          <p className="truncate text-sm text-neutral-400">{user.email}</p>
         </div>
       </div>
-
-      {/* Display name */}
-      <div className="space-y-1.5">
-        <label className="text-sm text-neutral-400 font-medium">Display name</label>
-        <input
-          type="text"
-          value={displayName}
-          onChange={(e) => setDisplayName(e.target.value)}
-          placeholder="Your name"
-          className="w-full bg-neutral-900 border border-white/10 rounded-lg px-3 py-2 text-sm text-white placeholder-neutral-600 focus:outline-none focus:ring-1 focus:ring-orange-500/50"
-        />
+      <label className="block text-sm font-medium">Display name
+        <input className={field} autoComplete="name" maxLength={100} disabled={saving} value={name} onChange={(e) => setName(e.target.value)} />
+      </label>
+      <div className="text-sm">
+        <p className="mb-2 font-medium">Sign-in methods</p>
+        <p className="text-neutral-400">
+          {user.providerData.map(({ providerId }) => providerId === "password" ? "Email and password" : providerId === "google.com" ? "Google" : providerId).join(" · ")}
+        </p>
       </div>
-
-      {/* Email (readonly) */}
-      <div className="space-y-1.5">
-        <label className="text-sm text-neutral-400 font-medium">Email</label>
-        <input
-          type="email"
-          value={user?.email ?? ""}
-          readOnly
-          className="w-full bg-neutral-900/50 border border-white/5 rounded-lg px-3 py-2 text-sm text-neutral-500 cursor-not-allowed"
-        />
-      </div>
-
-      {/* Provider badges */}
-      <div className="space-y-1.5">
-        <label className="text-sm text-neutral-400 font-medium">Linked accounts</label>
-        <div className="flex gap-2 flex-wrap">
-          {hasGoogle && (
-            <span className="px-3 py-1 rounded-full bg-white/5 border border-white/10 text-xs text-neutral-300">
-              Google
-            </span>
-          )}
-          {hasEmail && (
-            <span className="px-3 py-1 rounded-full bg-white/5 border border-white/10 text-xs text-neutral-300">
-              Email / Password
-            </span>
-          )}
-        </div>
-      </div>
-
-      <Button
-        onClick={handleSave}
-        disabled={saving}
-        className="bg-orange-500 hover:bg-orange-600 text-black rounded-lg gap-2"
-      >
-        {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-        Save changes
-      </Button>
-    </div>
+      <Button className={primary} disabled={saving || name.trim() === (user.displayName || "")}>{saving ? "Saving…" : "Save changes"}</Button>
+    </form>
   );
 }
 
-// ─── Preferences Tab ──────────────────────────────────────────────────────────
-function PreferencesTab() {
-  const { user } = useAuth();
-  const [prefs, setPrefs] = useState<UserPreferences>({
-    defaultModelType: "gemini",
-    defaultHoursLeft: 6,
-  });
-  const [loading, setLoading] = useState(true);
+function Preferences({ uid }: { uid: string }) {
+  const [prefs, setPrefs] = useState<UserPreferences>();
+  const [failed, setFailed] = useState(false);
   const [saving, setSaving] = useState(false);
-
-  const load = useCallback(async () => {
-    if (!user) return;
-    setLoading(true);
-    try {
-      const p = await getUserPreferences(user.uid);
-      setPrefs(p);
-    } finally {
-      setLoading(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      try {
+        const saved = await getUserPreferences(uid);
+        if (active) setPrefs(saved);
+      } catch {
+        if (active) setFailed(true);
+      }
     }
-  }, [user]);
+    void load();
+    return () => { active = false; };
+  }, [uid, attempt]);
 
-  useEffect(() => { load(); }, [load]);
-
-  async function handleSave() {
-    if (!user) return;
+  async function save() {
+    if (!prefs) return;
     setSaving(true);
     try {
-      await setUserPreferences(user.uid, {
-        defaultModelType: prefs.defaultModelType,
-        defaultHoursLeft: prefs.defaultHoursLeft,
-      });
-      toast.success("Preferences saved");
+      await setUserPreferences(uid, prefs);
+      toast.success("Study defaults saved");
     } catch {
-      toast.error("Failed to save preferences");
+      toast.error("Couldn’t save defaults. Try again.");
     } finally {
       setSaving(false);
     }
   }
-
-  if (loading) {
-    return (
-      <div className="flex items-center gap-2 text-sm text-neutral-500">
-        <Loader2 className="w-4 h-4 animate-spin" /> Loading preferences…
-      </div>
-    );
-  }
-
+  if (failed) return <p role="alert">Couldn’t load defaults. <button className="text-orange-300" onClick={() => { setFailed(false); setAttempt(attempt + 1); }}>Try again</button></p>;
+  if (!prefs) return <p role="status">Loading study defaults…</p>;
   return (
-    <div className="space-y-6">
-      {/* Default AI model */}
+    <fieldset className="space-y-6 text-sm" disabled={saving}>
+      <p className="text-neutral-400">New plans start with these settings. You can change them for each exam.</p>
       <div className="space-y-2">
-        <label className="text-sm text-neutral-400 font-medium">Default AI model</label>
-        <p className="text-xs text-neutral-600">Used when generating a new study strategy.</p>
-        <div className="flex gap-3">
-          {(["gemini", "custom"] as const).map((m) => (
-            <button
-              key={m}
-              onClick={() => setPrefs((p) => ({ ...p, defaultModelType: m }))}
-              className={`px-4 py-2 rounded-lg text-sm border transition-colors ${
-                prefs.defaultModelType === m
-                  ? "border-orange-500/60 bg-orange-500/10 text-orange-300"
-                  : "border-white/10 bg-white/5 text-neutral-400 hover:bg-white/10"
-              }`}
-            >
-              {m === "gemini" ? "Gemini (default)" : "Custom model"}
+        <p className="font-medium">AI provider</p>
+        <div className="flex flex-wrap gap-3">
+          {(["gemini", "custom"] as const).map((model) => (
+            <button key={model} aria-pressed={prefs.defaultModelType === model}
+              onClick={() => setPrefs({ ...prefs, defaultModelType: model })}
+              className="rounded-xl border border-white/10 px-4 py-3 hover:bg-white/5 aria-pressed:border-orange-400/50 aria-pressed:bg-orange-400/10 aria-pressed:text-orange-300">
+              {model === "gemini" ? "Gemini" : "Custom model"}
             </button>
           ))}
         </div>
+        {prefs.defaultModelType === "custom" && <p className="text-neutral-400">Enter your provider key when you create the plan.</p>}
       </div>
-
-      {/* Default study hours */}
       <div className="space-y-2">
-        <label className="text-sm text-neutral-400 font-medium">
-          Default study hours —{" "}
-          <span className="text-white font-semibold">{prefs.defaultHoursLeft}h</span>
+        <label htmlFor="study-time" className="flex justify-between font-medium">Study time <span className="text-orange-300">{prefs.defaultHoursLeft}h</span></label>
+        <input id="study-time" type="range" min={1} max={48} step={1} value={prefs.defaultHoursLeft} className="w-full"
+          onChange={(e) => setPrefs({ ...prefs, defaultHoursLeft: Number(e.target.value) })} />
+        <div className="flex justify-between text-xs text-neutral-400"><span>1h</span><span>48h</span></div>
+      </div>
+      <Button className={primary} onClick={() => void save()}>{saving ? "Saving…" : "Save defaults"}</Button>
+    </fieldset>
+  );
+}
+
+function Password({ user }: { user: User }) {
+  const [saving, setSaving] = useState(false);
+  const [show, setShow] = useState(false);
+  async function save(form: HTMLFormElement) {
+    if (!user.email) return;
+    const fields = new FormData(form);
+    const password = String(fields.get("new"));
+    if (password !== fields.get("confirm")) return toast.error("Passwords don’t match.");
+    setSaving(true);
+    try {
+      await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, String(fields.get("current"))));
+      await updatePassword(user, password);
+      form.reset();
+      setShow(false);
+      toast.success("Password updated");
+    } catch {
+      toast.error("Couldn’t update the password. Check your current password and try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); void save(e.currentTarget); }} className="space-y-5 text-sm">
+      {(["current", "new", "confirm"] as const).map((key, index) => (
+        <label key={key} className="block font-medium">{["Current password", "New password", "Confirm new password"][index]}
+          <input name={key} className={field} type={show ? "text" : "password"} required minLength={index ? 6 : undefined}
+            autoComplete={index ? "new-password" : "current-password"} />
         </label>
-        <p className="text-xs text-neutral-600">Pre-fills the &quot;hours left&quot; field on the strategy form.</p>
-        <input
-          type="range"
-          min={1}
-          max={48}
-          step={1}
-          value={prefs.defaultHoursLeft}
-          onChange={(e) => setPrefs((p) => ({ ...p, defaultHoursLeft: Number(e.target.value) }))}
-          className="w-full accent-orange-500"
-        />
-        <div className="flex justify-between text-xs text-neutral-600">
-          <span>1h</span><span>48h</span>
-        </div>
-      </div>
-
-      <Button
-        onClick={handleSave}
-        disabled={saving}
-        className="bg-orange-500 hover:bg-orange-600 text-black rounded-lg gap-2"
-      >
-        {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-        Save preferences
-      </Button>
-    </div>
+      ))}
+      <button type="button" className="flex items-center gap-2 text-neutral-300" aria-pressed={show} onClick={() => setShow(!show)}>
+        {show ? <EyeOff size={16} /> : <Eye size={16} />} {show ? "Hide" : "Show"} passwords
+      </button>
+      <Button className={primary} disabled={saving}>{saving ? "Updating…" : "Update password"}</Button>
+    </form>
   );
 }
 
-// ─── Security Tab ─────────────────────────────────────────────────────────────
-function SecurityTab() {
-  const { user } = useAuth();
-  const hasEmail = user?.providerData.some((p) => p.providerId === "password");
+function DeleteData({ user, hasPassword }: { user: User; hasPassword: boolean }) {
+  const [scope, setScope] = useState<"study" | "account">();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
-  const [currentPwd, setCurrentPwd] = useState("");
-  const [newPwd, setNewPwd] = useState("");
-  const [confirmPwd, setConfirmPwd] = useState("");
-  const [showCurrent, setShowCurrent] = useState(false);
-  const [showNew, setShowNew] = useState(false);
-  const [saving, setSaving] = useState(false);
-
-  async function handleChangePassword() {
-    if (!user || !user.email) return;
-    if (newPwd.length < 6) { toast.error("New password must be at least 6 characters"); return; }
-    if (newPwd !== confirmPwd) { toast.error("Passwords do not match"); return; }
-    setSaving(true);
+  async function remove(form: HTMLFormElement) {
+    if (!scope || busy) return;
+    setBusy(true);
+    setError("");
     try {
-      const cred = EmailAuthProvider.credential(user.email, currentPwd);
-      await reauthenticateWithCredential(user, cred);
-      await updatePassword(user, newPwd);
-      toast.success("Password updated successfully");
-      setCurrentPwd(""); setNewPwd(""); setConfirmPwd("");
-    } catch (err: unknown) {
-      const code = (err as { code?: string }).code;
-      if (code === "auth/wrong-password" || code === "auth/invalid-credential") {
-        toast.error("Current password is incorrect");
+      if (hasPassword && user.email) {
+        const credential = EmailAuthProvider.credential(user.email, String(new FormData(form).get("password")));
+        await reauthenticateWithCredential(user, credential);
       } else {
-        toast.error("Failed to update password");
+        await reauthenticateWithPopup(user, getGoogleProvider());
       }
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  if (!hasEmail) {
-    return (
-      <div className="rounded-lg bg-neutral-900 border border-white/10 p-4 text-sm text-neutral-400">
-        Password management is only available for accounts using email / password sign-in.
-        Your account uses Google sign-in, so there is no password to change here.
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-6">
-      <p className="text-sm text-neutral-400">Change your account password below.</p>
-
-      {/* Current password */}
-      <div className="space-y-1.5">
-        <label className="text-sm text-neutral-400 font-medium">Current password</label>
-        <div className="relative">
-          <input
-            type={showCurrent ? "text" : "password"}
-            value={currentPwd}
-            onChange={(e) => setCurrentPwd(e.target.value)}
-            className="w-full bg-neutral-900 border border-white/10 rounded-lg px-3 py-2 text-sm text-white pr-10 focus:outline-none focus:ring-1 focus:ring-orange-500/50"
-          />
-          <button
-            type="button"
-            onClick={() => setShowCurrent((v) => !v)}
-            className="absolute right-3 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-white"
-          >
-            {showCurrent ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-          </button>
-        </div>
-      </div>
-
-      {/* New password */}
-      <div className="space-y-1.5">
-        <label className="text-sm text-neutral-400 font-medium">New password</label>
-        <div className="relative">
-          <input
-            type={showNew ? "text" : "password"}
-            value={newPwd}
-            onChange={(e) => setNewPwd(e.target.value)}
-            className="w-full bg-neutral-900 border border-white/10 rounded-lg px-3 py-2 text-sm text-white pr-10 focus:outline-none focus:ring-1 focus:ring-orange-500/50"
-          />
-          <button
-            type="button"
-            onClick={() => setShowNew((v) => !v)}
-            className="absolute right-3 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-white"
-          >
-            {showNew ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-          </button>
-        </div>
-      </div>
-
-      {/* Confirm password */}
-      <div className="space-y-1.5">
-        <label className="text-sm text-neutral-400 font-medium">Confirm new password</label>
-        <input
-          type="password"
-          value={confirmPwd}
-          onChange={(e) => setConfirmPwd(e.target.value)}
-          className="w-full bg-neutral-900 border border-white/10 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-1 focus:ring-orange-500/50"
-        />
-      </div>
-
-      <Button
-        onClick={handleChangePassword}
-        disabled={saving || !currentPwd || !newPwd || !confirmPwd}
-        className="bg-orange-500 hover:bg-orange-600 text-black rounded-lg gap-2"
-      >
-        {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Shield className="w-4 h-4" />}
-        Update password
-      </Button>
-    </div>
-  );
-}
-
-// ─── Danger Zone Tab ──────────────────────────────────────────────────────────
-function DangerTab() {
-  const { user } = useAuth();
-  const hasEmail = user?.providerData.some((p) => p.providerId === "password");
-
-  const [deletingData, setDeletingData] = useState(false);
-  const [deletingAccount, setDeletingAccount] = useState(false);
-  const [confirmDeleteData, setConfirmDeleteData] = useState(false);
-  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
-  const [reauthPwd, setReauthPwd] = useState("");
-
-  async function handleDeleteAllData() {
-    if (!user) return;
-    setDeletingData(true);
-    try {
-      const db = getFirebaseDb();
-      const batch = writeBatch(db);
-
-      // Delete all strategies (and their sub-collections would need individual deletes)
-      const strategiesSnap = await getDocs(collection(db, "users", user.uid, "strategies"));
-      for (const stratDoc of strategiesSnap.docs) {
-        // Delete sources sub-collection
-        const sourcesSnap = await getDocs(collection(db, "users", user.uid, "strategies", stratDoc.id, "sources"));
-        sourcesSnap.docs.forEach((s) => batch.delete(s.ref));
-        // Delete indexedChunks sub-collection
-        const chunksSnap = await getDocs(collection(db, "users", user.uid, "strategies", stratDoc.id, "indexedChunks"));
-        chunksSnap.docs.forEach((c) => batch.delete(c.ref));
-        batch.delete(stratDoc.ref);
+      const result = await fetch(`/api/account?scope=${scope}`, {
+        method: "DELETE", headers: { Authorization: `Bearer ${await user.getIdToken(true)}` },
+      });
+      if (!result.ok) {
+        const body = await result.json();
+        setError(body.error ?? "Deletion could not finish. Please try again.");
+        return;
       }
-
-      // Delete all study sessions
-      const sessionsSnap = await getDocs(collection(db, "users", user.uid, "studySessions"));
-      sessionsSnap.docs.forEach((s) => batch.delete(s.ref));
-
-      await batch.commit();
-      toast.success("All study data deleted");
-      setConfirmDeleteData(false);
+      clearStudyModels();
+      try { sessionStorage.removeItem("kalexam:active-strategy-job"); } catch { /* Storage may be blocked. */ }
+      if (scope === "account") await signOut(getFirebaseAuth());
+      else toast.success("Study data deleted");
+      setScope(undefined);
     } catch {
-      toast.error("Failed to delete data");
+      setError("Couldn’t confirm deletion. Check your sign-in details and connection before trying again.");
     } finally {
-      setDeletingData(false);
-    }
-  }
-
-  async function handleDeleteAccount() {
-    if (!user) return;
-    setDeletingAccount(true);
-    try {
-      // Re-authenticate if email/password account
-      if (hasEmail && user.email) {
-        if (!reauthPwd) { toast.error("Enter your password to confirm"); setDeletingAccount(false); return; }
-        const cred = EmailAuthProvider.credential(user.email, reauthPwd);
-        await reauthenticateWithCredential(user, cred);
-      }
-
-      // Delete Firestore data first
-      const db = getFirebaseDb();
-      const batch = writeBatch(db);
-      const strategiesSnap = await getDocs(collection(db, "users", user.uid, "strategies"));
-      for (const stratDoc of strategiesSnap.docs) {
-        const sourcesSnap = await getDocs(collection(db, "users", user.uid, "strategies", stratDoc.id, "sources"));
-        sourcesSnap.docs.forEach((s) => batch.delete(s.ref));
-        const chunksSnap = await getDocs(collection(db, "users", user.uid, "strategies", stratDoc.id, "indexedChunks"));
-        chunksSnap.docs.forEach((c) => batch.delete(c.ref));
-        batch.delete(stratDoc.ref);
-      }
-      const sessionsSnap = await getDocs(collection(db, "users", user.uid, "studySessions"));
-      sessionsSnap.docs.forEach((s) => batch.delete(s.ref));
-      // Delete preferences doc
-      const prefDoc = doc(db, "users", user.uid, "preferences", "settings");
-      batch.delete(prefDoc);
-      await batch.commit();
-
-      // Delete auth account
-      await deleteUser(user);
-      // Firebase auth state change will redirect via RequireAuth
-    } catch (err: unknown) {
-      const code = (err as { code?: string }).code;
-      if (code === "auth/wrong-password" || code === "auth/invalid-credential") {
-        toast.error("Incorrect password");
-      } else if (code === "auth/requires-recent-login") {
-        toast.error("Please sign out, sign back in, then try again");
-      } else {
-        toast.error("Failed to delete account");
-      }
-      setDeletingAccount(false);
+      setBusy(false);
     }
   }
 
   return (
-    <div className="space-y-6">
-      {/* Delete all data */}
-      <div className="rounded-lg border border-red-900/40 bg-red-950/10 p-5 space-y-3">
-        <div>
-          <h3 className="text-sm font-semibold text-red-400">Delete all study data</h3>
-          <p className="text-xs text-neutral-500 mt-1">
-            Permanently removes all your strategies, sources, indexed chunks, and study sessions.
-            Your account will remain active.
-          </p>
+    <div className="space-y-5 text-sm">
+      <p className="leading-relaxed text-neutral-300">Both options permanently delete your plans, study history, generated answers and uploaded files. Close other study tabs first.</p>
+      {(["study", "account"] as const).map((kind) => (
+        <div className="space-y-3 rounded-xl border border-red-400/20 p-4" key={kind}>
+          <h3 className="text-base font-medium">{kind === "study" ? "Delete study data" : "Delete account"}</h3>
+          <p className="text-neutral-400">{kind === "study" ? "Keep your account and study defaults." : "Also remove your sign-in and study defaults."}</p>
+          {scope === kind ? (
+            <form onSubmit={(e) => { e.preventDefault(); void remove(e.currentTarget); }} className="space-y-4">
+              <p className="text-red-300">This cannot be undone. {hasPassword ? "Enter your password to confirm." : "Confirm with Google when prompted."}</p>
+              {hasPassword && <input aria-label="Current password" className={field} type="password" name="password" autoComplete="current-password" required />}
+              {error && <p role="alert" className="text-red-200">{error}</p>}
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" variant="outline" disabled={busy} onClick={() => setScope(undefined)}>Cancel</Button>
+                <Button disabled={busy} className="bg-red-600 text-white hover:bg-red-500">{busy ? "Please wait…" : kind === "study" ? "Delete all study data" : "Delete my account"}</Button>
+              </div>
+            </form>
+          ) : <Button disabled={busy} onClick={() => { setScope(kind); setError(""); }} variant="outline" className="text-red-300">
+            {kind === "study" ? "Delete study data…" : "Delete account…"}
+          </Button>}
         </div>
-        {!confirmDeleteData ? (
-          <Button
-            variant="outline"
-            onClick={() => setConfirmDeleteData(true)}
-            className="border-red-500/40 text-red-400 hover:bg-red-500/10 rounded-lg"
-          >
-            Delete all study data
-          </Button>
-        ) : (
-          <div className="space-y-2">
-            <p className="text-xs text-red-400 font-medium">Are you sure? This cannot be undone.</p>
-            <div className="flex gap-2">
-              <Button
-                onClick={handleDeleteAllData}
-                disabled={deletingData}
-                className="bg-red-600 hover:bg-red-700 text-white rounded-lg gap-2"
-              >
-                {deletingData ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
-                Yes, delete everything
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => setConfirmDeleteData(false)}
-                className="border-white/10 text-neutral-400 hover:bg-white/5 rounded-lg"
-              >
-                Cancel
-              </Button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Delete account */}
-      <div className="rounded-lg border border-red-900/60 bg-red-950/20 p-5 space-y-3">
-        <div>
-          <h3 className="text-sm font-semibold text-red-400">Delete account</h3>
-          <p className="text-xs text-neutral-500 mt-1">
-            Permanently deletes your account and all associated data. This action is irreversible.
-          </p>
-        </div>
-        {!confirmDeleteAccount ? (
-          <Button
-            variant="outline"
-            onClick={() => setConfirmDeleteAccount(true)}
-            className="border-red-500/40 text-red-400 hover:bg-red-500/10 rounded-lg"
-          >
-            Delete my account
-          </Button>
-        ) : (
-          <div className="space-y-3">
-            <p className="text-xs text-red-400 font-medium">
-              This will permanently delete your account and all data.
-            </p>
-            {hasEmail && (
-              <input
-                type="password"
-                placeholder="Enter your password to confirm"
-                value={reauthPwd}
-                onChange={(e) => setReauthPwd(e.target.value)}
-                className="w-full bg-neutral-900 border border-red-900/40 rounded-lg px-3 py-2 text-sm text-white placeholder-neutral-600 focus:outline-none focus:ring-1 focus:ring-red-500/50"
-              />
-            )}
-            <div className="flex gap-2">
-              <Button
-                onClick={handleDeleteAccount}
-                disabled={deletingAccount || (hasEmail && !reauthPwd)}
-                className="bg-red-700 hover:bg-red-800 text-white rounded-lg gap-2"
-              >
-                {deletingAccount ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
-                Yes, delete my account
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => { setConfirmDeleteAccount(false); setReauthPwd(""); }}
-                className="border-white/10 text-neutral-400 hover:bg-white/5 rounded-lg"
-              >
-                Cancel
-              </Button>
-            </div>
-          </div>
-        )}
-      </div>
+      ))}
     </div>
   );
 }
 
-// ─── Settings Content (inner, expects auth) ───────────────────────────────────
-function SettingsContent() {
-  const [activeTab, setActiveTab] = useState<Tab>("profile");
-
-  const tabContent: Record<Tab, React.ReactNode> = {
-    profile: <ProfileTab />,
-    preferences: <PreferencesTab />,
-    security: <SecurityTab />,
-    danger: <DangerTab />,
-  };
-
+function Settings({ user }: { user: User }) {
+  const [tab, setTab] = useState<Tab>("Profile");
+  const password = user.providerData.some(({ providerId }) => providerId === "password");
   return (
-    <div className="min-h-screen bg-neutral-950 text-white">
-      <AuthenticatedNavBar />
-      <main className="max-w-3xl mx-auto px-4 pt-28 pb-20">
-        <div className="mb-8">
-          <h1 className="text-2xl font-bold">Account Settings</h1>
-          <p className="text-sm text-neutral-500 mt-1">Manage your profile, preferences, and account security.</p>
-        </div>
-
-        <div className="flex gap-1 border-b border-white/10 mb-8 overflow-x-auto">
-          {TABS.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              onClick={() => setActiveTab(id)}
-              className={`flex items-center gap-2 px-4 py-2.5 text-sm font-medium whitespace-nowrap border-b-2 transition-colors ${
-                activeTab === id
-                  ? "border-orange-500 text-orange-400"
-                  : "border-transparent text-neutral-500 hover:text-neutral-300"
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              {label}
+    <main className="mx-auto min-h-dvh max-w-6xl px-4 pt-24 pb-16 text-white sm:px-6 md:pt-28 lg:px-8">
+      <h1 className="mb-8 text-3xl font-semibold tracking-tight sm:text-4xl">Account settings</h1>
+      <div className="grid items-start gap-6 md:grid-cols-[14rem_minmax(0,42rem)] md:gap-10">
+        <nav className={`${glass.tabs} grid grid-cols-2 gap-1 md:grid-cols-1`} aria-label="Account settings">
+          {tabs.map(([label, Icon]) => (
+            <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}
+              className="flex min-h-11 items-center gap-2 rounded-full px-3 text-left text-sm font-medium text-neutral-300 hover:bg-white/5">
+              <Icon size={17} /> {label}
             </button>
           ))}
-        </div>
-
-        <div>{tabContent[activeTab]}</div>
-      </main>
-    </div>
+        </nav>
+        <section className={`${glass.panel} min-w-0 p-5 sm:p-8`}>
+          <h2 className="mb-6 border-b border-white/10 pb-5 text-xl font-semibold tracking-tight">{tab}</h2>
+          {tab === "Profile" && <Profile user={user} />}
+          {tab === "Study defaults" && <Preferences uid={user.uid} />}
+          {tab === "Password" && (password ? <Password user={user} /> : <p className="text-sm text-neutral-300">You sign in with Google. Manage your password in your Google account.</p>)}
+          {tab === "Delete data" && <DeleteData user={user} hasPassword={password} />}
+        </section>
+      </div>
+    </main>
   );
 }
 
-// ─── Page export ──────────────────────────────────────────────────────────────
-export default function SettingsPage() {
+export default function SettingsPage(): React.JSX.Element {
+  const { user } = useAuth();
   return (
     <RequireAuth redirectTo="/settings">
-      <SettingsContent />
+      <AuthenticatedNavBar />
+      {user && <Settings user={user} key={user.uid} />}
     </RequireAuth>
   );
 }

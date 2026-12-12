@@ -36,7 +36,12 @@ function splitAtSentenceBoundary(text: string, maxChars: number): string[] {
             wordBuffer = next;
           } else {
             if (wordBuffer) chunks.push(wordBuffer.trim());
-            wordBuffer = word;
+            let offset = 0;
+            while (word.length - offset > maxChars) {
+              chunks.push(word.slice(offset, offset + maxChars));
+              offset += maxChars;
+            }
+            wordBuffer = word.slice(offset);
           }
         }
         current = wordBuffer;
@@ -65,20 +70,8 @@ export function splitIntoChunks(text: string, targetChars = DEFAULT_TARGET_CHARS
 
     if (candidate.length <= targetChars) {
       buffer = candidate;
-    } else if (buffer) {
-      // flush buffer
-      result.push(buffer.trim());
-      // if this paragraph alone is too large, sentence-split it
-      if (para.length > MAX_CHARS) {
-        const sentenceChunks = splitAtSentenceBoundary(para, MAX_CHARS);
-        const last = sentenceChunks.pop();
-        result.push(...sentenceChunks);
-        buffer = last ?? "";
-      } else {
-        buffer = para;
-      }
     } else {
-      // buffer was empty, para itself exceeds target
+      if (buffer) result.push(buffer.trim());
       if (para.length > MAX_CHARS) {
         const sentenceChunks = splitAtSentenceBoundary(para, MAX_CHARS);
         const last = sentenceChunks.pop();
@@ -92,9 +85,5 @@ export function splitIntoChunks(text: string, targetChars = DEFAULT_TARGET_CHARS
 
   if (buffer.trim()) result.push(buffer.trim());
 
-  // Final safety pass: any chunk still over MAX_CHARS gets hard-split
-  return result.flatMap((chunk) => {
-    if (chunk.length <= MAX_CHARS) return [chunk];
-    return splitAtSentenceBoundary(chunk, MAX_CHARS);
-  });
+  return result;
 }

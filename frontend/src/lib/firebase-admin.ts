@@ -50,18 +50,9 @@ function getAdminApp(): App {
         }),
       });
       return cachedApp;
-    } catch (error) {
-      if (isProductionEnv()) {
-        throw new Error(
-          `Invalid Firebase service account JSON: ${
-            error instanceof Error ? error.message : "unknown error"
-          }`,
-        );
-      }
-
-      console.warn("[firebase-admin] Firebase service account JSON is invalid, falling back", {
-        message: error instanceof Error ? error.message : "unknown error",
-      });
+    } catch {
+      if (isProductionEnv()) throw new Error("Invalid Firebase service account configuration.");
+      console.warn("[firebase-admin] Invalid service account configuration. Trying the next credential source.");
     }
   }
 
