@@ -2,30 +2,39 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
   ArrowRight,
+  ArrowUp,
   BookOpenCheck,
   ChevronDown,
+  FileText,
   FileUp,
   ListOrdered,
+  NotebookPen,
+  Presentation,
 } from "lucide-react";
 
 import glass from "@/app/glass.module.css";
+import styles from "@/app/landing.module.css";
 import { useAuth } from "@/components/AuthProvider";
+import { EmberField } from "@/components/EmberField";
 import { HeroSection } from "@/components/HeroSection";
 import { KalExamLogo } from "@/components/KalExamLogo";
+import { StudyTour } from "@/components/StudyTour";
 import { Button } from "@/components/ui/button";
 
 const steps = [
-  [FileUp, "Add your material", "Upload your notes and syllabus. Add past papers if you have them."],
-  [ListOrdered, "Set your study time", "See what to study first, with a time estimate for each topic."],
-  [BookOpenCheck, "Practise and review", "Ask about your notes, take a quick quiz and track what you’ve covered."],
+  [FileUp, "Add your material", "Start with your syllabus and notes. Add past papers or YouTube links."],
+  [ListOrdered, "Set your study time", "See what to study first and how long to spend on each topic."],
+  [BookOpenCheck, "Practise and review", "Ask about your notes, try exam questions and track your progress."],
 ] as const;
 
 const questions = [
-  ["What do I need to upload?", "Add your syllabus as text or a file, plus study material such as lecture slides or notes. KalExam accepts PDF, DOCX, PPT and PPTX files."],
+  ["What do I need to upload?", "Paste or upload your syllabus and add at least one study file, such as lecture slides or notes. KalExam accepts PDF, DOCX, PPT and PPTX files."],
+  ["What if I only have an hour?", "Set your study time to one hour. If the topics would take longer, KalExam adjusts the minutes by priority so the plan fits. Try the 1h option in the sample plan above."],
   ["Do I need past papers?", "No. You can start with your syllabus and notes. Past papers help KalExam spot repeated questions, but no plan can predict your exam."],
+  ["Can I use a YouTube lecture?", "Yes. Add the video link under Past papers & YouTube when you create your plan. You still need a syllabus and a study file."],
   ["Can I come back to a plan?", "Yes. Sign in with the same account and open your dashboard to resume a topic, check your progress or download your plan as a PDF."],
   ["How are my files used?", "KalExam stores your materials in Firebase under your account. It sends relevant content to Gemini or the model provider you choose. YouTube processing can also use Gemini. Only upload files you have permission to share."],
 ];
@@ -33,21 +42,74 @@ const questions = [
 export default function KalExamLanding(): React.JSX.Element {
   const router = useRouter();
   const { user } = useAuth();
+  const nav = useRef<HTMLElement>(null);
   useEffect(() => {
     if (user) router.replace("/dashboard");
   }, [router, user]);
 
+  useEffect(() => {
+    const menu = nav.current;
+    if (!menu) return;
+    const links = Array.from(menu.querySelectorAll("a"));
+    const sections = links.map(link => document.getElementById(link.hash.slice(1)));
+    let active: HTMLAnchorElement | undefined;
+
+    const highlight = () => {
+      const link = menu.querySelector<HTMLAnchorElement>("a:hover, a:focus-visible") ?? active;
+      const width = link?.offsetWidth;
+      menu.style.setProperty("--highlight", width ? "1" : "0");
+      if (width) {
+        menu.style.setProperty("--left", link.offsetLeft + "px");
+        menu.style.setProperty("--width", width + "px");
+      }
+    };
+
+    const follow = () => {
+      if (!menu.offsetWidth) return;
+      const threshold = Math.min(220, innerHeight / 3);
+      const index = sections.findLastIndex(section => section && section.getBoundingClientRect().top <= threshold);
+      const current = links[Math.max(0, index)];
+      if (active === current) return;
+      active?.removeAttribute("aria-current");
+      active = current;
+      active.setAttribute("aria-current", "location");
+      highlight();
+    };
+
+    const events = new AbortController();
+    const { signal } = events;
+    const observer = new ResizeObserver(() => { follow(); highlight(); });
+    observer.observe(menu);
+    for (const type of ["pointerover", "pointerleave", "focusin", "focusout"]) {
+      menu.addEventListener(type, highlight, { signal });
+    }
+    window.addEventListener("scroll", follow, { passive: true, signal });
+    return () => {
+      observer.disconnect();
+      active?.removeAttribute("aria-current");
+      events.abort();
+    };
+  }, [user]);
+
   if (user) return <p role="status" className="grid min-h-dvh place-items-center text-neutral-400">Opening your dashboard…</p>;
 
   return (
-    <div className={glass.scene}>
+    <div id="top" className={`${glass.scene} ${styles.landing}`}>
+      <EmberField />
       <div className="mx-auto max-w-7xl px-4 pt-4 sm:px-8 sm:pt-6 lg:px-12">
-        <header className={`${glass.glass} flex items-center justify-between gap-2 rounded-full p-2 pl-4 sm:p-2.5 sm:pl-7`}>
+        <header className={`${glass.glass} ${styles.header} flex items-center justify-between gap-2 rounded-full p-2 pl-4 sm:p-2.5 sm:pl-7`}>
           <KalExamLogo className="tracking-[-.05em] max-sm:text-lg" linked={false} />
-          <nav aria-label="Main" className="hidden gap-1 text-sm whitespace-nowrap font-medium text-white/85 md:absolute md:left-1/2 md:flex md:-translate-x-1/2">
-            <a className="rounded-full px-4 py-3 transition-colors hover:bg-white/10 hover:text-white" href="#sample">Sample plan</a>
-            <a className="rounded-full px-4 py-3 transition-colors hover:bg-white/10 hover:text-white" href="#how-it-works">How it works</a>
-            <a className="rounded-full px-4 py-3 transition-colors hover:bg-white/10 hover:text-white" href="#faq">FAQ</a>
+          <nav ref={nav} aria-label="Main" className={`${styles.nav} hidden gap-1 text-sm whitespace-nowrap font-medium text-white/85 md:absolute md:left-1/2 md:flex md:-translate-x-1/2`}>
+            {[
+              ["#sample", "Sample plan"],
+              ["#how-it-works", "How it works"],
+              ["#study-preview", "Try a lesson"],
+              ["#faq", "FAQ"],
+            ].map(([href, title]) => (
+              <a key={href} className="rounded-full px-4 py-3 transition-colors hover:text-white max-lg:first:hidden" href={href}>
+                {title}
+              </a>
+            ))}
           </nav>
           <div className="flex items-center gap-3 sm:gap-6">
             <Link href="/auth" className="py-3 text-sm font-medium hover:underline">Sign in</Link>
@@ -58,7 +120,7 @@ export default function KalExamLanding(): React.JSX.Element {
         </header>
         <main>
           <HeroSection />
-          <section id="how-it-works" aria-label="How it works" className="grid gap-7 px-2 py-10 md:grid-cols-3 md:gap-10 md:py-14 lg:gap-14 lg:px-5">
+          <section id="how-it-works" aria-label="How it works" className={`${styles.steps} grid gap-7 px-2 py-10 md:grid-cols-3 md:gap-10 md:py-14 lg:gap-14 lg:px-5`}>
             {steps.map(([Icon, title, text]) => (
               <div key={title} className="flex items-start gap-4 md:max-lg:flex-col">
                 <div className={`${glass.glass} grid size-12 shrink-0 place-items-center rounded-2xl`}>
@@ -71,7 +133,8 @@ export default function KalExamLanding(): React.JSX.Element {
               </div>
             ))}
           </section>
-          <section id="faq" className="grid gap-6 border-t border-white/10 px-2 py-16 md:grid-cols-[.8fr_1.2fr] md:py-24 lg:px-5">
+          <StudyTour />
+          <section id="faq" className={`${styles.faq} grid gap-6 border-t border-white/10 px-2 py-16 md:grid-cols-[.8fr_1.2fr] md:py-24 lg:px-5`}>
             <h2 className="text-3xl font-semibold tracking-tight md:text-4xl">Common questions</h2>
             <div className="divide-y divide-white/10">
               {questions.map(([question, answer]) => (
@@ -84,12 +147,26 @@ export default function KalExamLanding(): React.JSX.Element {
               ))}
             </div>
           </section>
+          <section aria-labelledby="start-title" className={`${styles.closing} relative isolate flex flex-col items-center gap-7 py-16 text-center sm:py-24`}>
+            <div aria-hidden className="absolute inset-y-0 left-1/2 -z-10 w-[96vw] min-w-[44rem] -translate-x-1/2 bg-[radial-gradient(ellipse_50%_90%_at_50%_110%,#fa7128_0%,#84270d_40%,transparent_100%)]" />
+            <div aria-hidden className="flex items-center justify-center">
+              {[FileText, NotebookPen, Presentation].map((Icon, index) => (
+                <div key={index} className={`${glass.glass} -mx-1.5 grid size-16 place-items-center rounded-[1.25rem] text-orange-200 first:-rotate-12 last:rotate-12 even:z-10 even:-translate-y-2 even:text-white sm:size-20 sm:rounded-3xl`}>
+                  <Icon strokeWidth={1.5} className="size-7 sm:size-9" />
+                </div>
+              ))}
+            </div>
+            <h2 id="start-title" className="text-4xl font-semibold tracking-[-.05em] text-balance sm:text-6xl">Now try it with your notes.</h2>
+            <Button asChild className={`${glass.primary} h-[3.25rem] rounded-full text-base font-semibold has-[>svg]:px-6`}>
+              <Link href="/auth?mode=signup&next=/upload">Build my plan <ArrowRight /></Link>
+            </Button>
+          </section>
         </main>
         <footer className="flex items-center justify-between border-t border-white/10 py-8">
           <KalExamLogo size="sm" />
-          <Link className="flex items-center gap-2 text-sm font-medium text-orange-400" href="/auth?mode=signup&next=/upload">
-            Build my plan <ArrowRight className="size-4" />
-          </Link>
+          <a className="flex min-h-11 items-center gap-2 text-sm font-medium text-white/80 hover:text-white" href="#top">
+            Back to top <ArrowUp aria-hidden className="size-4" />
+          </a>
         </footer>
       </div>
     </div>

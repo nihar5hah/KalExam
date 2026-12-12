@@ -1,0 +1,234 @@
+.lesson {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, .86fr) minmax(0, 1.14fr);
+  align-items: center;
+  justify-items: center;
+  gap: clamp(2rem, 5vw, 5rem);
+  padding: clamp(4.5rem, 8vw, 7.5rem) 1.25rem;
+  border-top: 1px solid #ffffff1a;
+}
+
+.lesson::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 -15vw;
+  background: url("/ember.svg") right center / 90% 100% no-repeat;
+  mask-image: radial-gradient(ellipse 49% 50% at 70% 50%, #000 10%, #000a 44%, transparent);
+}
+
+.kicker {
+  margin-bottom: .85rem;
+  font-size: .75rem;
+  font-weight: 600;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: #ffb679;
+}
+
+.lesson .title {
+  font-size: clamp(2.4rem, 4.5vw, 4rem);
+  line-height: 1.06;
+  letter-spacing: -.05em;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem;
+  padding-bottom: clamp(4rem, 7vw, 6rem);
+}
+
+.feature {
+  scroll-margin-top: 2rem;
+  position: relative;
+  isolation: isolate;
+  border: 1px solid #ffffff1c;
+  border-radius: 2.25rem;
+  background:
+    radial-gradient(ellipse 85% 65% at 25% 101%, #a7451e80, transparent),
+    linear-gradient(155deg, #201d1e, #101011 54%);
+  box-shadow: inset 0 1px 1px #ffffff12;
+  padding: clamp(1.5rem, 3.3vw, 3rem);
+}
+
+.feature + .feature {
+  background:
+    radial-gradient(ellipse 68% 53% at 96% 81%, #bf410aa1, transparent),
+    linear-gradient(155deg, #201d1e, #101011 54%);
+}
+
+.copy {
+  min-height: 11.75rem;
+  padding-bottom: 1.75rem;
+}
+
+.copy h2 {
+  font-size: clamp(1.65rem, 2.55vw, 2.125rem);
+  font-weight: 600;
+  line-height: 1.12;
+  letter-spacing: -.04em;
+  text-wrap: balance;
+}
+
+.copy p:last-child {
+  margin-top: .85rem;
+  max-width: 27rem;
+  line-height: 1.55;
+  color: #ffffffb8;
+}
+
+.paperStack {
+  position: relative;
+  max-width: 25rem;
+  margin: 1.6rem auto 1rem;
+  color: #29221d;
+}
+
+.paperStack::before, .paperStack::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: 1rem;
+  background: #d6b89a;
+  box-shadow: 0 8px 25px #1305004d;
+  transform: rotate(-6deg);
+}
+
+.paperStack::after {
+  background: #f6d2ac;
+  transform: rotate(3.5deg);
+}
+
+.paper {
+  padding: clamp(1.25rem, 2.5vw, 2rem);
+  border-radius: 1rem;
+  background: linear-gradient(120deg, #fffcf4, #f6e6d5);
+  box-shadow: 0 10px 30px #43150040, inset 0 1px 2px white;
+}
+
+.question {
+  margin: .625rem 0 1.25rem;
+  font: 1.36rem/1.4 Georgia, serif;
+  letter-spacing: -.02em;
+}
+
+.progress {
+  margin: 0 auto;
+  max-width: 26rem;
+  border-radius: 1.75rem;
+  padding: 1.4rem clamp(1.25rem, 2vw, 1.75rem) 1rem;
+}
+
+.ring {
+  display: grid;
+  position: relative;
+  flex-shrink: 0;
+  width: 4rem;
+  aspect-ratio: 1;
+  place-items: center;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ring::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(#ff8327, #ffd59d calc(1turn * var(--portion)), #ffffff24 0);
+  mask: radial-gradient(closest-side, transparent calc(100% - 6px), black calc(100% - 5px));
+}
+
+@media (max-width: 959px) {
+  .lesson, .pair {
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 38rem;
+    margin-inline: auto;
+  }
+  .lesson { padding-inline: 0; }
+  .lesson::before {
+    inset: 20% -30vw 0;
+    background-size: cover;
+    mask-image: radial-gradient(ellipse 50% 50% at 55% 50%, black, transparent);
+  }
+  .lesson > div:first-child { text-align: center; }
+  .copy { min-height: auto; }
+}
+
+@media (max-width: 480px) {
+  .feature { padding: 1.75rem 1rem 1.25rem; border-radius: 1.75rem; }
+  .copy { padding-inline: .4rem; }
+  .paperStack { margin: .75rem .45rem 1.5rem; }
+  .paperStack::before { transform: rotate(-3deg); }
+  .paperStack::after { transform: rotate(2deg); }
+  .question { font-size: 1.2rem; }
+  .progress { padding-inline: 1rem; }
+  .ring { width: 3.5rem; }
+}
+
+@property --portion {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@keyframes lightShift {
+  from { transform: translate(-8%, 12%) scale(.9); opacity: .35; }
+  to { transform: translate(5%, -8%) scale(1.08); }
+}
+@keyframes lift {
+  from { opacity: .18; transform: perspective(1200px) translateY(60px) rotateX(8deg) scale(.95); }
+}
+@keyframes traceTree { from { stroke-dashoffset: 1; } }
+@keyframes unfold { from { transform: rotate(0) translateY(12px); } }
+@keyframes tick {
+  from { transform: scale(.65) rotate(-16deg); }
+  65% { transform: scale(1.15) rotate(4deg); }
+}
+@keyframes nextTopic { from { opacity: .3; translate: 0 6px; } }
+
+@media (prefers-reduced-motion: no-preference) {
+  .ring { transition: --portion .55s var(--out); }
+  .progress input:checked + span { animation: tick .35s var(--out); }
+  .progress [role="status"] p { animation: nextTopic .36s var(--out); }
+  .paper details[open] p { animation: nextTopic .32s var(--out); }
+  .paper summary svg { transition: rotate .3s var(--spring); }
+
+  @media (hover: hover) {
+    .paper, .progress { transition: translate .42s var(--out); }
+    .paper:hover, .progress:hover { translate: 0 -5px; }
+  }
+
+  @supports (animation-timeline: view()) {
+    .lesson::before {
+      animation: lightShift linear both;
+      animation-timeline: view();
+    }
+    .lesson > div, .feature {
+      animation: lift var(--out) backwards;
+      animation-timeline: view();
+      animation-range: entry 0% cover 33%;
+    }
+    .lesson > div:last-child, .feature + .feature {
+      animation-range-end: cover 40%;
+    }
+    .lesson svg[role="img"] {
+      view-timeline-name: --tree;
+    }
+    .lesson svg[role="img"] line {
+      stroke-dasharray: 1;
+      animation: traceTree linear both;
+      animation-timeline: --tree;
+      animation-range: entry 0% entry 65%;
+    }
+    .lesson svg[role="img"] line:nth-of-type(n+3) { animation-range: entry 48% entry 100%; }
+    .paperStack::before, .paperStack::after {
+      animation: unfold var(--spring) backwards;
+      animation-timeline: view();
+      animation-range: entry 0% cover 42%;
+    }
+  }
+}

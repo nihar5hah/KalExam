@@ -11,6 +11,7 @@ import {
 import { ArrowRight, Eye, EyeOff, LoaderCircle } from "lucide-react";
 
 import glass from "@/app/glass.module.css";
+import styles from "@/app/workspaceMotion.module.css";
 import { useAuth } from "@/components/AuthProvider";
 import { KalExamLogo } from "@/components/KalExamLogo";
 import { Button } from "@/components/ui/button";
@@ -83,8 +84,8 @@ function AuthForm() {
   }
 
   return (
-    <form onSubmit={(event) => { event.preventDefault(); void submit(); }} className={`${glass.glass} ${glass.form} mx-auto w-full min-w-0 max-w-[28rem] rounded-[2rem] p-6 sm:p-9`}>
-      <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">{modes[mode][0]}</h1>
+    <form onSubmit={(event) => { event.preventDefault(); void submit(); }} className={`${glass.glass} ${glass.form} ${styles.auth} mx-auto w-full min-w-0 max-w-[28rem] rounded-[2rem] p-6 sm:p-9`}>
+      <h1 key={mode} className="text-3xl font-semibold tracking-tight sm:text-4xl">{modes[mode][0]}</h1>
       <p className="mt-3 mb-7 text-sm leading-relaxed text-white/75">
         {mode === "reset" ? "Enter your account email to request a password reset." : mode === "signup"
           ? "Save your study plans and track your progress." : "Pick up where you left off."}

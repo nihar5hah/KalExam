@@ -402,3 +402,16 @@
   .widget, .picker, .option:has(input:checked) { outline: 1px solid; }
   .bar, .dot { display: none; }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  .bar .seg {
+    transform-origin: left;
+    animation: fillBar .45s var(--out) calc(var(--i) * 60ms) backwards;
+  }
+  .topic {
+    animation: rowIn .55s var(--out) calc(.23s + var(--row) * 65ms) backwards;
+  }
+}
+
+@keyframes fillBar { from { scale: 0 1; } }
+@keyframes rowIn { from { opacity: 0; translate: 0 10px; } }

@@ -1,0 +1,136 @@
+.landing {
+  --out: cubic-bezier(.18,.8,.24,1);
+  --spring: cubic-bezier(.23,1.4,.42,1);
+}
+.landing main :is(section[id], :focus-visible) { scroll-margin-top: 5.5rem; }
+
+.embers {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  width: 100%;
+  height: clamp(49rem,60vw,56rem);
+  pointer-events: none;
+  mask-image: linear-gradient(to bottom, transparent 4%, #000 20%, #000 84%, transparent 97%);
+}
+
+.landing .header {
+  position: sticky;
+  top: .75rem;
+  z-index: 10;
+  background-color: #171314ac;
+}
+
+.nav::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--width, 0px);
+  transform: translateX(var(--left, 0px));
+  opacity: var(--highlight, 0);
+  border-radius: 99px;
+  background: linear-gradient(160deg,#ffffff33,#ffb37114);
+  box-shadow: inset 0 1px 1px #ffffff52, inset 0 -1px 2px #ffc3963d, 0 2px 7px #0002;
+  pointer-events: none;
+  z-index: -1;
+}
+.nav a[aria-current] { color: white; }
+.hero h1 span { display: inline-block; padding-bottom: .09em; margin-bottom: -.09em; }
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(1.3rem); filter: blur(6px); }
+}
+@keyframes settle {
+  from { opacity: 0; transform: perspective(950px) translateY(42px) rotateX(9deg) rotateY(-8deg) scale(.95); }
+  72% { transform: perspective(950px) translateY(-3px) rotateX(-1deg); }
+}
+@keyframes gleam {
+  from { background-position: 100% center, center; }
+  to { background-position: 0% center, center; }
+}
+@keyframes dock {
+  to { transform: scale(.97); background-color: #100f11dc; box-shadow: inset 0 1px 1px #ffffff33, 0 12px 32px #08030155; }
+}
+@keyframes coast { to { translate: 0 13%; scale: 1.055; } }
+@keyframes enter {
+  from { opacity: .1; translate: 0 2.25rem; }
+}
+@keyframes spread { from { transform: translateX(var(--overlap)) rotate(var(--fold)); } }
+@keyframes sunrise { from { opacity: .35; scale: .62 .5; } }
+
+@media (prefers-reduced-motion: no-preference) {
+  .nav::before {
+    transition: transform .44s var(--spring), width .35s var(--out), opacity .2s;
+  }
+  .hero h1 > *, .hero > div > p, .hero > div > div {
+    animation: rise .7s var(--out) backwards;
+  }
+  .hero h1 span {
+    background-image: linear-gradient(110deg, transparent 40%, #fff6d7 50%, transparent 60%),
+      linear-gradient(112deg, #ffdbab 2%, #ff9e53 42%, #ff751c 92%);
+    background-size: 300% 100%, 100%;
+    animation: rise .7s .09s var(--out) backwards, gleam 1.35s .4s var(--out) backwards;
+  }
+  .hero > div > p { animation-delay: .17s; }
+  .hero > div > div { animation-delay: .23s; }
+  .hero > section { animation: settle .95s .1s var(--out) backwards; }
+
+  .landing a svg, .steps > div > div:first-child, .faq summary svg {
+    transition: translate .32s var(--spring), rotate .32s var(--spring);
+  }
+  .landing a[data-slot]:hover svg { translate: 4px 0; }
+  .landing a[href="#how-it-works"]:hover svg { translate: 0 3px; }
+  .landing footer a:hover svg { translate: 0 -4px; }
+  .steps > div:hover > div:first-child { translate: 0 -5px; rotate: -6deg; }
+  .faq details[open] p { animation: rise .32s var(--out); }
+
+  @supports (interpolate-size: allow-keywords) {
+    .faq details { interpolate-size: allow-keywords; }
+    .faq details::details-content {
+      block-size: 0;
+      overflow: clip;
+      transition: block-size .33s var(--out), content-visibility .33s allow-discrete;
+    }
+    .faq details[open]::details-content { block-size: auto; }
+  }
+
+  @supports (animation-timeline: view()) {
+    .landing .header {
+      animation: dock linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 160px;
+    }
+    .landing::before, .embers {
+      animation: coast linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 90vh;
+    }
+    .steps > div, .faq h2, .faq details, .closing h2, .closing a {
+      animation: enter var(--out) both;
+      animation-timeline: view();
+      animation-range: entry 0% cover 24%;
+    }
+    .steps > div:nth-child(2) { animation-range-end: cover 29%; }
+    .steps > div:nth-child(3) { animation-range-end: cover 34%; }
+
+    .faq details:focus-within { animation: none; }
+    .closing > div:first-child {
+      transform-origin: center bottom;
+      animation: sunrise ease-out both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 90%;
+    }
+    .closing > div:nth-child(2) > div:not(:nth-child(2)) {
+      --overlap: 85%;
+      --fold: 20deg;
+      animation: spread var(--spring) both;
+      animation-timeline: view();
+      animation-range: entry 0% cover 36%;
+    }
+    .closing > div:nth-child(2) > div:last-child { --overlap: -85%; --fold: -20deg; }
+  }
+}
+
+@media (max-width: 1023px) { .embers { height: 76rem; } }
+@media (max-width: 640px) { .embers { height: 67rem; } }
+@media (prefers-reduced-motion: reduce) { .embers { display: none; } }

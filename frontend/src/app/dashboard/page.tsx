@@ -6,6 +6,7 @@ import { Suspense, useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight, LoaderCircle, Plus } from "lucide-react";
 
 import glass from "@/app/glass.module.css";
+import styles from "@/app/workspaceMotion.module.css";
 import { useAuth } from "@/components/AuthProvider";
 import { AuthenticatedNavBar } from "@/components/AuthenticatedNavBar";
 import { RequireAuth } from "@/components/RequireAuth";
@@ -153,7 +154,7 @@ function Dashboard() {
   return (
     <RequireAuth redirectTo={id ? `/dashboard?id=${encodeURIComponent(id)}` : "/dashboard"}>
       <AuthenticatedNavBar />
-      <main className="mx-auto min-h-dvh max-w-6xl px-4 pt-24 pb-16 text-white sm:px-6 md:pt-28 lg:px-8">
+      <main className={`${styles.plans} mx-auto min-h-dvh max-w-6xl px-4 pt-24 pb-16 text-white sm:px-6 md:pt-28 lg:px-8`}>
         {user && <Plans key={`${user.uid}:${id}`} uid={user.uid} id={id} />}
       </main>
     </RequireAuth>

@@ -10,14 +10,15 @@ import {
 } from "lucide-react";
 
 import glass from "@/app/glass.module.css";
+import motion from "@/app/landing.module.css";
 import { Button } from "@/components/ui/button";
 import styles from "@/components/SamplePlan.module.css";
 
-const sample = [
-  ["Trees and traversal", "Trace preorder, inorder and postorder on the same binary tree.", 36],
+export const sampleTopics = [
+  ["Trees and traversal", "Trace preorder, inorder and postorder on the same binary tree.", 36, "#study-preview", "Try the lesson"],
   ["Graph algorithms", "Compare breadth-first and depth-first search on a small graph.", 30],
   ["Sorting", "Practise a merge sort and explain its time complexity.", 24],
-  ["Stacks and queues", "Work through one past question for each data structure.", 20],
+  ["Stacks and queues", "Compare the order in which a stack and a queue return items.", 20, "#exam-mode", "Try an exam question"],
   ["Quick quiz", "Close your notes. Explain the hardest topic from memory.", 10],
 ] as const;
 
@@ -62,14 +63,14 @@ function SamplePlan() {
           </div>
         </div>
       </div>
-      <div aria-hidden className={styles.bar}>
-        {sample.map(([title, , minutes], index) => (
+      <div key={hours} aria-hidden className={styles.bar}>
+        {sampleTopics.map(([title, , minutes], index) => (
           <span key={title} className={styles.seg} style={{ flex: minutes, "--i": index } as React.CSSProperties} />
         ))}
       </div>
       <div className={styles.tray}>
-        {sample.map(([title, detail, minutes], index) => (
-          <details className={styles.topic} name="sample-topic" key={title}>
+        {sampleTopics.map(([title, detail, minutes, href, action], index) => (
+          <details className={styles.topic} name="sample-topic" key={title} style={{ "--row": index } as React.CSSProperties}>
             <summary className={styles.summary}>
               <span aria-hidden className={styles.dot} style={{ "--i": index } as React.CSSProperties} />
               <span className={styles.name}>{title}</span>
@@ -78,7 +79,14 @@ function SamplePlan() {
               </span>
               <ChevronDown aria-hidden className={styles.chevron} />
             </summary>
-            <p className={styles.detail}>{detail}</p>
+            <div className={styles.detail}>
+              <p>{detail}</p>
+              {href && (
+                <a href={href} className="inline-flex min-h-11 items-center gap-1.5 font-semibold text-orange-200 hover:underline">
+                  {action} <ArrowDown className="size-4" aria-hidden />
+                </a>
+              )}
+            </div>
           </details>
         ))}
       </div>
@@ -88,10 +96,10 @@ function SamplePlan() {
 
 export function HeroSection(): React.JSX.Element {
   return (
-    <div className="grid items-start gap-12 px-1 pt-14 pb-9 sm:gap-16 sm:pt-20 lg:grid-cols-[1.13fr_1fr] lg:gap-10 lg:px-5 lg:pt-24 lg:pb-24 xl:pt-28">
+    <div className={`${motion.hero} grid items-start gap-12 px-1 pt-14 pb-9 sm:gap-16 sm:pt-20 lg:grid-cols-[1.13fr_1fr] lg:gap-10 lg:px-5 lg:pt-24 lg:pb-24 xl:pt-28`}>
       <div className="text-center lg:pt-14 lg:text-left">
         <h1 className={glass.headline}>
-          Exam kal hai?<br />
+          <strong className="block font-[650]">Exam kal hai?</strong>
           <span>We got you.</span>
         </h1>
         <p className="mx-auto mt-6 max-w-[27rem] text-base leading-[1.5] text-balance text-white/80 sm:text-xl lg:mx-0 lg:text-pretty">

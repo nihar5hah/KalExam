@@ -13,8 +13,10 @@ import {
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import { Suspense, useMemo, useState } from "react";
+import { motion } from "framer-motion";
 
 import glass from "@/app/glass.module.css";
+import styles from "@/app/workspaceMotion.module.css";
 import { useAuth } from "@/components/AuthProvider";
 import { AuthenticatedNavBar } from "@/components/AuthenticatedNavBar";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
@@ -172,7 +174,7 @@ function Workspace({ plan }: { plan: StudyPlan }) {
           <div className={cn("max-h-[25dvh] overflow-y-auto [@media(max-height:500px)]:hidden", current === "Chat" && "max-lg:hidden")}>
             <StudyTopicHero plan={plan} />
           </div>
-          <nav aria-label="Study sections" className={cn(glass.tabs, "flex justify-between gap-1 sm:justify-start")}>
+          <nav aria-label="Study sections" className={cn(glass.tabs, styles.tabs, "flex justify-between gap-1 sm:justify-start")}>
             {sections.map(({ name, icon: Icon }) => (
               <button type="button" key={name} disabled={sourcesOnly && name !== "Sources"}
                 className={cn(
@@ -181,6 +183,7 @@ function Workspace({ plan }: { plan: StudyPlan }) {
                   current === "Chat" && name === "Learn" && "lg:bg-white/10 lg:text-white",
                 )}
                 aria-pressed={current === name} onClick={() => setSection(name)}>
+                {current === name && <motion.span aria-hidden layoutId="study-pill" className={styles.pill} />}
                 <Icon className="hidden size-4 sm:block" />{name}
                 {name === "Sources" && !plan.sourcesReadOnly && <span className="hidden text-xs tabular-nums sm:inline">{active.length}</span>}
               </button>
@@ -188,7 +191,7 @@ function Workspace({ plan }: { plan: StudyPlan }) {
           </nav>
         </div>
 
-        <div className="flex min-h-0 flex-1 gap-6 py-3 sm:py-5 lg:gap-8">
+        <div className={`${styles.study} flex min-h-0 flex-1 gap-6 py-3 sm:py-5 lg:gap-8`}>
           <div className={cn("min-h-0 min-w-0 flex-1 overflow-y-auto", current !== "Sources" && "hidden")}>
             {plan.sourcesReadOnly ? (
               <p className="text-sm leading-6 text-neutral-400">
@@ -210,7 +213,7 @@ function Workspace({ plan }: { plan: StudyPlan }) {
                 <span>{completedCount}/{total} topics</span><span>{Math.round(completedCount / total * 100)}%</span>
               </p>
               <div className="h-1 overflow-hidden rounded-full bg-white/10">
-                <div className="h-full rounded-full bg-orange-400 transition-all" style={{ width: `${completedCount / total * 100}%` }} />
+                <div className={`${styles.progress} h-full rounded-full bg-orange-400`} style={{ width: `${completedCount / total * 100}%` }} />
               </div>
             </div>
             {next && <span className="hidden truncate border-l border-white/10 pl-4 text-sm text-neutral-400 lg:block">Up next · {next.title}</span>}
@@ -219,7 +222,7 @@ function Workspace({ plan }: { plan: StudyPlan }) {
             <Button type="button" variant={completed ? "outline" : "default"} disabled={completed || saving}
               className={cn("h-11 rounded-full px-2 sm:px-3 max-sm:has-[>svg]:px-2", completed ? "text-emerald-300 disabled:opacity-100" : glass.primary)}
               onClick={() => void markCompleted()}>
-              {saving ? <LoaderCircle className="animate-spin" /> : <Check />}
+              {saving ? <LoaderCircle className="animate-spin" /> : <Check className={completed ? styles.done : undefined} />}
               {completed ? "Completed" : saving ? "Saving…" : "Mark complete"}
             </Button>
             <Button asChild variant={completed ? "default" : "outline"}

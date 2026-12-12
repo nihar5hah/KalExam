@@ -19,8 +19,10 @@ import {
   UserRound,
 } from "lucide-react";
 import { toast } from "sonner";
+import { motion } from "framer-motion";
 
 import glass from "@/app/glass.module.css";
+import styles from "@/app/workspaceMotion.module.css";
 import { useAuth } from "@/components/AuthProvider";
 import { AuthenticatedNavBar } from "@/components/AuthenticatedNavBar";
 import { clearStudyModels } from "@/components/hooks/study-types";
@@ -249,15 +251,16 @@ function Settings({ user }: { user: User }) {
     <main className="mx-auto min-h-dvh max-w-6xl px-4 pt-24 pb-16 text-white sm:px-6 md:pt-28 lg:px-8">
       <h1 className="mb-8 text-3xl font-semibold tracking-tight sm:text-4xl">Account settings</h1>
       <div className="grid items-start gap-6 md:grid-cols-[14rem_minmax(0,42rem)] md:gap-10">
-        <nav className={`${glass.tabs} grid grid-cols-2 gap-1 md:grid-cols-1`} aria-label="Account settings">
+        <nav className={`${glass.tabs} ${styles.tabs} grid grid-cols-2 gap-1 md:grid-cols-1`} aria-label="Account settings">
           {tabs.map(([label, Icon]) => (
             <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}
               className="flex min-h-11 items-center gap-2 rounded-full px-3 text-left text-sm font-medium text-neutral-300 hover:bg-white/5">
+              {tab === label && <motion.span aria-hidden layoutId="settings-pill" className={styles.pill} />}
               <Icon size={17} /> {label}
             </button>
           ))}
         </nav>
-        <section className={`${glass.panel} min-w-0 p-5 sm:p-8`}>
+        <section key={tab} className={`${glass.panel} ${styles.panel} min-w-0 p-5 sm:p-8`}>
           <h2 className="mb-6 border-b border-white/10 pb-5 text-xl font-semibold tracking-tight">{tab}</h2>
           {tab === "Profile" && <Profile user={user} />}
           {tab === "Study defaults" && <Preferences uid={user.uid} />}
